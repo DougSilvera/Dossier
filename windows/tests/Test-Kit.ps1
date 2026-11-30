@@ -1015,12 +1015,12 @@ try {
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $d = Run 'Test-Dossier.ps1'
     Check 'sync repairs a shell guard hook under the wrong matcher' ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
-    foreach ($m in @('startup', 'resume', 'clear|compact', 'Startup|Resume')) {
+    foreach ($m in @('startup', 'resume', 'clear|compact', 'Startup|Resume', 'startup|resume')) {
         Set-GuardMatcher 'SessionStart' 'dossier-guard' $m
         $d = Run 'Test-Dossier.ps1'
-        Check "doctor fails a session guard hook under matcher '$m'" ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+\[firm\] guard hook in .* has a matcher that skips startup or resume') $d.Out
+        Check "doctor fails a session guard hook under matcher '$m'" ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+\[firm\] guard hook in .* has a matcher that skips startup, resume or fork') $d.Out
     }
-    foreach ($m in @('', '*', 'startup|resume', 'startup|resume|clear|compact', 'startup, resume')) {
+    foreach ($m in @('', '*', 'startup|resume|fork', 'startup|resume|fork|clear|compact', 'startup, resume, fork')) {
         Set-GuardMatcher 'SessionStart' 'dossier-guard' $m
         $d = Run 'Test-Dossier.ps1'
         Check "doctor accepts a session guard hook under matcher '$m'" ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out

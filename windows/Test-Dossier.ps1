@@ -61,9 +61,9 @@ foreach ($e in $reg.Entries) {
         if ($missingAllow.Count) { Report 'WARN' "$tag missing shared allow rules: $($missingAllow -join ', ') (Sync-Dossier -Apply)" }
         else { Report 'ok' "$tag shared allow rules in place" }
     }
-    $sessionSources = @('startup', 'resume'); $shellTools = @('Bash', 'PowerShell')
+    $sessionSources = @('startup', 'resume', 'fork'); $shellTools = @('Bash', 'PowerShell')
     if (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1')) { Report 'FAIL' "$tag guard hook not wired in $settingsFile" }
-    elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1' $sessionSources)) { Report 'FAIL' "$tag guard hook in $settingsFile has a matcher that skips startup or resume, so it doesn't check every session (remove the matcher)" }
+    elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1' $sessionSources)) { Report 'FAIL' "$tag guard hook in $settingsFile has a matcher that skips startup, resume or fork, so it doesn't check every session (remove the matcher)" }
     if (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1')) { Report 'FAIL' "$tag shell guard hook not wired in $settingsFile" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1' $shellTools)) { Report 'FAIL' "$tag shell guard hook in $settingsFile has a matcher that skips Bash or PowerShell, so those commands go unchecked (Sync-Dossier -Apply)" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' "dossier-shellguard.ps1`" -WorkspaceRoot `"$($reg.WorkspaceRoot.Replace('\', '/'))`"" $shellTools)) { Report 'WARN' "$tag shell guard hook doesn't pass -WorkspaceRoot $($reg.WorkspaceRoot), so every delete asks (Sync-Dossier -Apply)" }
