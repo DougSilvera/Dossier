@@ -100,7 +100,10 @@ try {
     $env:DOSSIER_CONFIG = Join-Path $tmp '.dossier.json'
     Write-Registry @($widget) -Permissions @{ deny = @('Bash(curl:*)') }
     $threw = $false; try { Read-DsrRegistry | Out-Null } catch { $threw = $true }
-    Check 'registry rejects shared permissions other than allow and ask' $threw
+    Check 'registry rejects shared permissions other than allow' $threw
+    Write-Registry @($widget) -Permissions @{ allow = @('Bash'); ask = @('Bash(rm:*)') }
+    $msg = ''; try { Read-DsrRegistry | Out-Null } catch { $msg = $_.Exception.Message }
+    Check 'registry rejects the retired shared ask list, saying so' ($msg -match 'permissions\.ask is retired') $msg
 
     Write-Registry @($acme, $widget)
     $reg = Read-DsrRegistry
@@ -218,35 +221,52 @@ try {
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
 
-    # --- shared allow and ask rules: merged like deny, skipped where an entry opts out
+    # --- shared allow rules: merged like deny, skipped where an entry opts out
     $fz = Read-Json "$tmp\.claude\settings.json"
     $fz.permissions.allow = @('Bash'); $fz.permissions.ask = @('Bash(hand:*)')
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", ($fz | ConvertTo-Json -Depth 32))
     $acmeOut = [ordered]@{}; foreach ($k in $acme.Keys) { $acmeOut[$k] = $acme[$k] }; $acmeOut.sharedPermissions = $false
-    $shared = [ordered]@{ allow = @('Bash', 'PowerShell'); ask = @('Bash(rm:*)', 'PowerShell(git clean:*)') }
+    $shared = [ordered]@{ allow = @('Bash', 'PowerShell') }
     Write-Registry @($acmeOut, $widget) -Permissions $shared
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync with shared permissions exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
     $wz = Read-Json "$tmp\.claude-homes\widgetco\settings.json"
-    Check 'shared allow and ask reach an included home' ((@($wz.permissions.allow) -join ',') -eq 'Bash,PowerShell' -and (@($wz.permissions.ask) -join ',') -eq 'Bash(rm:*),PowerShell(git clean:*)') ($wz.permissions | ConvertTo-Json)
+    Check 'shared allow reaches an included home, with no ask rules' ((@($wz.permissions.allow) -join ',') -eq 'Bash,PowerShell' -and -not $wz.permissions.Contains('ask')) ($wz.permissions | ConvertTo-Json)
+    Check 'the plan counts allow rules only' ($r.Out -match 'widgetco\\settings\.json \(.*2 allow rules, guard hooks' -and $r.Out -notmatch 'ask rules') $r.Out
     $ac = Read-Json "$tmp\.claude-homes\acme\settings.json"
     Check 'an entry with sharedPermissions false gets none' (-not $ac.permissions.Contains('allow') -and -not $ac.permissions.Contains('ask'))
     $fz = Read-Json "$tmp\.claude\settings.json"
     Check 'a shared rule the home already had is not duplicated' ((@($fz.permissions.allow) -join ',') -eq 'Bash,PowerShell') (@($fz.permissions.allow) -join ',')
-    Check 'hand-added ask rule survives' ('Bash(hand:*)' -in $fz.permissions.ask -and 'Bash(rm:*)' -in $fz.permissions.ask)
-    Check 'only rules Sync added are tracked' ((@((Read-Json "$tmp\.claude\dossier.managed.json").allow) -join ',') -eq 'PowerShell')
+    Check 'hand-added ask rule survives' ((@($fz.permissions.ask) -join ',') -eq 'Bash(hand:*)') (@($fz.permissions.ask) -join ',')
+    $fzManaged = Read-Json "$tmp\.claude\dossier.managed.json"
+    Check 'only rules Sync added are tracked' ((@($fzManaged.allow) -join ',') -eq 'PowerShell' -and -not $fzManaged.Contains('ask'))
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync with shared permissions is idempotent' ($r.Out -match 'In sync\.') $r.Out
 
     $wz.permissions.allow = @($wz.permissions.allow) + 'Read(mine)'
     [IO.File]::WriteAllText("$tmp\.claude-homes\widgetco\settings.json", ($wz | ConvertTo-Json -Depth 32))
-    Write-Registry @($acmeOut, $widget) -Permissions ([ordered]@{ allow = @('PowerShell'); ask = @('Bash(rm:*)') })
+    Write-Registry @($acmeOut, $widget) -Permissions ([ordered]@{ allow = @('PowerShell') })
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $wz = Read-Json "$tmp\.claude-homes\widgetco\settings.json"
-    Check 'a rule dropped from the registry goes where Sync added it' ('Bash' -notin $wz.permissions.allow -and 'PowerShell(git clean:*)' -notin $wz.permissions.ask)
+    Check 'a rule dropped from the registry goes where Sync added it' ('Bash' -notin $wz.permissions.allow)
     Check 'hand-added allow rule survives a registry change' ('Read(mine)' -in $wz.permissions.allow -and 'PowerShell' -in $wz.permissions.allow)
     $fz = Read-Json "$tmp\.claude\settings.json"
     Check 'a dropped rule the home had by hand stays' ('Bash' -in $fz.permissions.allow -and 'PowerShell' -in $fz.permissions.allow)
+
+    # --- retired shared ask rules: the ones an older Sync added go, hand-added ones stay
+    $wzFile = "$tmp\.claude-homes\widgetco\settings.json"; $wzManagedFile = "$tmp\.claude-homes\widgetco\dossier.managed.json"
+    $wz = Read-Json $wzFile; $wz.permissions.ask = @('Bash(rm:*)', 'Bash(hand:*)', 'PowerShell(git clean:*)')
+    [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
+    $wzManaged = Read-Json $wzManagedFile; $wzManaged.ask = @('Bash(rm:*)', 'PowerShell(git clean:*)')
+    [IO.File]::WriteAllText($wzManagedFile, ($wzManaged | ConvertTo-Json -Depth 4))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $wz = Read-Json $wzFile; $wzManaged = Read-Json $wzManagedFile
+    Check 'ask rules an older Sync added are removed' ($r.Code -eq 0 -and (@($wz.permissions.ask) -join ',') -eq 'Bash(hand:*)') "$(@($wz.permissions.ask) -join ',') $($r.Out)"
+    Check 'the managed file no longer tracks ask rules' (-not $wzManaged.Contains('ask') -and (@($wzManaged.allow) -join ',') -eq 'PowerShell') ($wzManaged | ConvertTo-Json)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'removing old ask rules is idempotent' ($r.Out -match 'In sync\.') $r.Out
+    $wz.permissions.Remove('ask')
+    [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
 
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
@@ -921,23 +941,52 @@ try {
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor is quiet about a wired -WorkspaceRoot' ($d.Out -notmatch 'doesn''t pass -WorkspaceRoot') $d.Out
 
+    # --- doctor: a guard hook counts only under a matcher that covers what it guards
+    function Set-GuardMatcher([string] $Event, [string] $Script, $Matcher) {
+        $s = Read-Json "$tmp\.claude\settings.json"
+        foreach ($g in @($s.hooks[$Event])) {
+            if (($g.hooks | ConvertTo-Json -Depth 4) -notmatch $Script) { continue }
+            if ($null -eq $Matcher) { $g.Remove('matcher') } else { $g.matcher = $Matcher }
+        }
+        [IO.File]::WriteAllText("$tmp\.claude\settings.json", ($s | ConvertTo-Json -Depth 32))
+    }
+    foreach ($m in @('Bash', 'Read', 'PowerShell', 'bash|powershell', 'Bash|Power', '^Bash$', 'Edit|Write', '[', 'Bas|Power|x-y')) {
+        Set-GuardMatcher 'PreToolUse' 'dossier-shellguard' $m
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor fails a shell guard hook under matcher '$m'" ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+\[firm\] shell guard hook in .* has a matcher that skips Bash or PowerShell' -and $d.Out -notmatch 'doesn''t pass -WorkspaceRoot') $d.Out
+    }
+    foreach ($m in @($null, '', '*', 'Bash|PowerShell', 'PowerShell|Bash|Read', '.*', '^(Bash|PowerShell)$', 'Bash|Power.*')) {
+        Set-GuardMatcher 'PreToolUse' 'dossier-shellguard' $m
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor accepts a shell guard hook under matcher '$m'" ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
+    }
+    Set-GuardMatcher 'PreToolUse' 'dossier-shellguard' 'Read'
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'sync repairs a shell guard hook under the wrong matcher' ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
+    foreach ($m in @('startup', 'resume', 'clear|compact', 'Startup|Resume')) {
+        Set-GuardMatcher 'SessionStart' 'dossier-guard' $m
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor fails a session guard hook under matcher '$m'" ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+\[firm\] guard hook in .* has a matcher that skips startup or resume') $d.Out
+    }
+    foreach ($m in @('', '*', 'startup|resume', 'startup|resume|clear|compact', 'startup, resume')) {
+        Set-GuardMatcher 'SessionStart' 'dossier-guard' $m
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor accepts a session guard hook under matcher '$m'" ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
+    }
+    [IO.File]::WriteAllText("$tmp\.claude\settings.json", $orig)
+
     Write-Registry @($acmeOut, $widget) -Permissions $shared
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $d = Run 'Test-Dossier.ps1'
-    Check 'doctor passes a home with every shared rule' ($d.Code -eq 0 -and $d.Out -match 'ok\s+\[widgetco\] shared allow and ask rules in place') $d.Out
+    Check 'doctor passes a home with every shared rule' ($d.Code -eq 0 -and $d.Out -match 'ok\s+\[widgetco\] shared allow rules in place') $d.Out
     Check 'doctor skips shared rules for an opted-out home' ($d.Out -notmatch '\[acme\] (missing )?shared') $d.Out
     $wzFile = "$tmp\.claude-homes\widgetco\settings.json"
     $s = Read-Json $wzFile; $orig = $s | ConvertTo-Json -Depth 32
-    $s.permissions.ask = @($s.permissions.ask | Where-Object { $_ -ne 'Bash(rm:*)' })
-    [IO.File]::WriteAllText($wzFile, ($s | ConvertTo-Json -Depth 32))
-    $d = Run 'Test-Dossier.ps1'
-    Check 'doctor fails a home missing a shared ask rule' ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+\[widgetco\] missing shared ask rules: Bash\(rm:\*\)') $d.Out
-    [IO.File]::WriteAllText($wzFile, $orig)
-    $s = Read-Json $wzFile
     $s.permissions.allow = @($s.permissions.allow | Where-Object { $_ -ne 'PowerShell' })
     [IO.File]::WriteAllText($wzFile, ($s | ConvertTo-Json -Depth 32))
     $d = Run 'Test-Dossier.ps1'
-    Check 'doctor warns about a home missing a shared allow rule' ($d.Out -match 'WARN\s+\[widgetco\] missing shared allow rules: PowerShell' -and $d.Out -notmatch '\[widgetco\] missing shared ask') $d.Out
+    Check 'doctor warns about a home missing a shared allow rule' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+\[widgetco\] missing shared allow rules: PowerShell') $d.Out
     [IO.File]::WriteAllText($wzFile, $orig)
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null

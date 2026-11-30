@@ -232,10 +232,11 @@ function Read-DsrRegistry {
         if ($v -isnot [bool]) { throw "$What sharedPermissions must be true or false" }
         return $v
     }
-    $perms = [pscustomobject]@{ Allow = @(); Ask = @() }
+    $perms = [pscustomobject]@{ Allow = @() }
     if ($null -ne $raw.permissions) {
         foreach ($prop in $raw.permissions.PSObject.Properties) {
-            if ($prop.Name -cnotin @('allow', 'ask')) { throw "permissions.$($prop.Name) is not shared by Sync; only allow and ask are" }
+            if ($prop.Name -ceq 'ask') { throw "permissions.ask is retired: the shell guard now decides deletes, so Sync no longer shares ask rules. Remove it from $path; Sync removes the ask rules it added before" }
+            if ($prop.Name -cne 'allow') { throw "permissions.$($prop.Name) is not shared by Sync; only allow is" }
             $perms.($prop.Name) = @(@($prop.Value) | Where-Object { $_ } | ForEach-Object { [string]$_ })
         }
     }
@@ -608,8 +609,19 @@ function Get-DsrGuardCommand { return 'pwsh -NoProfile -File "' + $script:DsrGua
 
 function Get-DsrShellGuardCommand { return 'pwsh -NoProfile -File "' + $script:DsrShellGuardScript.Replace('\', '/') + '"' }
 
-function Test-DsrHooked($Settings, [string] $Event, [string] $Script) {
+function Test-DsrHooked($Settings, [string] $Event, [string] $Script, [string[]] $Tools = @()) {
     if (-not $Settings -or -not $Settings.hooks -or -not $Settings.hooks.$Event) { return $false }
-    foreach ($g in @($Settings.hooks.$Event)) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like "*$Script*") { return $true } } }
+    foreach ($g in @($Settings.hooks.$Event)) {
+        # Claude Code's matcher: empty or * matches everything; only letters, digits, _, -, spaces, ,
+        # and | is an exact name or list split on | or ,; anything else is a case-sensitive regex.
+        $m = [string]$g.matcher
+        $uncovered = @($Tools | Where-Object {
+            if ($m -eq '' -or $m -eq '*') { return $false }
+            if ($m -cmatch '^[A-Za-z0-9_ ,|-]+$') { return $_ -cnotin ($m -split '\s*[|,]\s*') }
+            try { return $_ -cnotmatch $m } catch { return $true }
+        })
+        if ($uncovered.Count) { continue }
+        foreach ($h in @($g.hooks)) { if ([string]$h.command -like "*$Script*") { return $true } }
+    }
     return $false
 }
