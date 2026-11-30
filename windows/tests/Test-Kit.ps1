@@ -710,6 +710,65 @@ try {
         @{ n = 'rg after a python heredoc, from above a denied root'; c = 'python - <<''EOF''<NL>x = 1<NL>EOF<NL>rg TODO'; d = $ws; want = 'deny' }
         @{ n = 'rg in a heredoc fed to bash, from above a denied root'; c = 'bash <<''EOF''<NL>rg TODO<NL>EOF'; d = $ws; want = 'deny' }
         @{ n = 'a python heredoc glob, from above a denied root'; c = 'python -I - x <<''EOF''<NL>import glob; glob.glob(''**'')<NL>EOF'; d = $ws; want = 'deny' }
+        # a recursive flag counts only unquoted and in the same command, and dir's only recursive switch is /s
+        @{ n = 'grep, then -r on the next line'; c = 'grep foo file.txt<NL>echo -r'; d = $ws; want = 'allow' }
+        @{ n = 'grep with -r inside a quoted argument'; c = 'grep -n foo file.txt "see -r"'; d = $ws; want = 'allow' }
+        @{ n = 'Copy-Item with -r inside a quoted comment'; c = 'Copy-Item a b # "x -r"'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem with a quoted "-r"'; c = 'Get-ChildItem x "-r"'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem, then -r on the next line'; c = 'Get-ChildItem .<NL>Write-Host -r'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'dir of a folder named s'; c = 'dir notes\s'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'dir of a file starting with s in a drive root'; c = 'dir C:\s.txt'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'dir of a drive root'; c = 'dir C:\'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'grep -rn, from above a denied root'; c = 'grep -rn x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after a quoted argument, from above a denied root'; c = 'grep -n "a b" -r .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after a backslash-newline, from above a denied root'; c = 'grep -n x \<NL>-r .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after an unclosed quote, from above a denied root'; c = 'grep x "a -r'; d = $ws; want = 'deny' }
+        @{ n = 'ls -la -R, from above a denied root'; c = 'ls -la -R'; d = $ws; want = 'deny' }
+        @{ n = 'cp -r, from above a denied root'; c = 'cp -r a b'; d = $ws; want = 'deny' }
+        @{ n = 'find, from above a denied root'; c = 'find . -name x'; d = $ws; want = 'deny' }
+        @{ n = 'tree, from above a denied root'; c = 'tree'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a path, from above a denied root'; c = 'Get-ChildItem x -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'gci -r, from above a denied root'; c = 'gci -r'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Copy-Item -Recurse, from above a denied root'; c = 'Copy-Item a b -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir -r, from above a denied root'; c = 'dir -r'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir /s, from above a denied root'; c = 'dir /s'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir /b /s, from above a denied root'; c = 'dir /b /s'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir /s/b, from above a denied root'; c = 'dir /s/b'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'cmd /c dir /b/s, from above a denied root'; c = 'cmd /c dir /b/s'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir /a/s, from above a denied root'; c = 'dir /a/s'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'cmd /c "dir /b /s", from above a denied root'; c = 'cmd /c "dir /b /s"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'cmd //c "dir /b/s", from above a denied root'; c = 'cmd //c "dir /b/s"'; d = $ws; want = 'deny' }
+        # Bash strips quotes, so a quoted flag is still a flag
+        @{ n = 'ls "-R", from above a denied root'; c = 'ls "-R"'; d = $ws; want = 'deny' }
+        @{ n = 'ls ''-R'' ., from above a denied root'; c = 'ls ''-R'' .'; d = $ws; want = 'deny' }
+        @{ n = 'ls -la "-R", from above a denied root'; c = 'ls -la "-R"'; d = $ws; want = 'deny' }
+        @{ n = 'grep -n x . "-r", from above a denied root'; c = 'grep -n x . "-r"'; d = $ws; want = 'deny' }
+        @{ n = 'grep -n x . ''--recursive'', from above a denied root'; c = 'grep -n x . ''--recursive'''; d = $ws; want = 'deny' }
+        # an escaped quote opens no quoted word
+        @{ n = 'grep x \" -r \" ., from above a denied root'; c = 'grep x \" -r \" .'; d = $ws; want = 'deny' }
+        @{ n = 'ls \" -R \", from above a denied root'; c = 'ls \" -R \"'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r between options with escaped quotes, from above a denied root'; c = 'grep -e x --include="a\"b" -r --exclude="c" .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after a Bash ''\'''' word, from above a denied root'; c = 'grep -e x ''it''\''''s.md'' -r ''y'''; d = $ws; want = 'deny' }
+        @{ n = 'gci between backtick-escaped quotes, from above a denied root'; c = 'gci `" -r `"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Copy-Item -Recurse after a backtick-escaped quote, from above a denied root'; c = 'Copy-Item "a`"b" -Recurse "c"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a backtick-escaped quote, from above a denied root'; c = 'Get-ChildItem -Filter "x`"" -Recurse -Exclude "y"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        # a newline inside brackets or a here-string doesn't end the command
+        @{ n = 'Get-ChildItem -Recurse after a multi-line ( ), from above a denied root'; c = 'Get-ChildItem -Path (<NL>''.''<NL>) -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Copy-Item -Recurse after a multi-line @( ), from above a denied root'; c = 'Copy-Item -Path @(<NL>''a'',<NL>''b''<NL>) -Destination c -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a multi-line $( ), from above a denied root'; c = 'Get-ChildItem -Path $(<NL>''.''<NL>) -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a here-string, from above a denied root'; c = 'Get-ChildItem @''<NL>it''s<NL>''@ -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after a multi-line $( ), from above a denied root'; c = 'grep -n x $(<NL>pwd<NL>) -r'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a trailing comma and newline, from above a denied root'; c = 'Get-ChildItem a,<NL>b -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Copy-Item -Recurse after a trailing comma and newline, from above a denied root'; c = 'Copy-Item -Path a,<NL>b -Destination c -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a trailing comma and a comment, from above a denied root'; c = 'Get-ChildItem cfg, # note<NL>ws -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a trailing comma and a block comment, from above a denied root'; c = 'Get-ChildItem cfg, <# x #><NL>ws -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a multi-line block comment, from above a denied root'; c = 'Get-ChildItem . <#<NL>x<NL>#> -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a multi-line { }, from above a denied root'; c = 'Get-ChildItem . -Filter {<NL>''x''<NL>} -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a quoted Bash flag with a newline and $( ), from above a denied root'; c = 'ls "-R"<NL>echo $(pwd)'; d = $ws; want = 'deny' }
+        @{ n = 'ls -R after a Bash $'''' word, from above a denied root'; c = 'ls $''a\''b'' -R ''c'''; d = $ws; want = 'deny' }
+        @{ n = 'grep -r after a Bash $'''' word, from above a denied root'; c = 'grep -e x $''a\''b'' -r ''y'' .'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a backtick-newline, from above a denied root'; c = 'Get-ChildItem . `<NL>-Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse after a backtick-CRLF, from above a denied root'; c = "Get-ChildItem . ``" + "`r<NL>-Recurse"; t = 'PowerShell'; d = $ws; want = 'deny' }
         # << in arithmetic is a shift, not a heredoc
         @{ n = 'a << inside (( ))'; c = '((python<<''EOF''))<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
         @{ n = 'a << inside (( )), outside'; c = '((python - <<''EOF''))<NL>rm -rf <OUT><NL>EOF'; want = 'ask' }

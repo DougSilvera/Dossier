@@ -428,10 +428,21 @@ try {
         if ($h) { Out-Deny ("dossier-shellguard: '$t' is inside $h. " + ($why -f $h)) }
     }
 
-    $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b[^;|&]*-r|cp\s+-[a-zA-Z]*[rR]|grep\s+[^;|&]*-[a-zA-Z]*[rR]|ls\s+[^;|&]*-[a-zA-Z]*R|Get-ChildItem\b[^;|&]*-r|gci\b[^;|&]*-r|dir\b[^;|&]*(-r|\\s\b)|Select-String\b[^;|&]*-r)'
-    # Only what the shell runs can be recursive: not an interpreter's heredoc script.
-    $shellText = ConvertTo-PathText (Expand-HomeVars (Hide-Pattern (Hide-HeredocBody $command)))
-    if ($shellText -match $recursive) {
+    # Only what the shell runs can be recursive: not an interpreter's heredoc script. Matched before
+    # ConvertTo-PathText, which turns dir's /s into a drive.
+    $runText = Expand-HomeVars (Hide-Pattern (Hide-HeredocBody $command))
+    $shellText = ConvertTo-PathText $runText
+    # The rest of one command: quoted words whole, escapes and line continuations, no newline or
+    # separator. A quote with no partner is plain text. Bash strips quotes, so "-r" is still a flag.
+    # A newline inside brackets, braces or a here-string or after a trailing comma, or an unknown
+    # tool, gets the broad form.
+    $ps = $in.tool_name -eq 'PowerShell'
+    $tail = if ($ps) { '(?:`(?:\r\n|[\s\S])|"(?:[^"`]|`[\s\S])*"|''[^'']*''|"(?![^"]*")|''(?![^'']*'')|[^;|&\r\n"''`])*' } else { '(?:\\(?:\r\n|[\s\S])|"(?:[^"\\]|\\[\s\S])*"|\$''(?:[^''\\]|\\[\s\S])*''|''[^'']*''|"(?![^"]*")|''(?![^'']*'')|\$(?!''(?:[^''\\]|\\[\s\S])*'')|[^;|&\r\n"''\\$])*' }
+    $open = if ($ps) { '' } else { '(?:(?:\\|["''])-?)?' }
+    if ($in.tool_name -notin 'Bash', 'PowerShell' -or ($runText -match '\n' -and $runText -match $(if ($ps) { '\(|@[''"]|\{|<#|,\s*(?:#|\r?\n)' } else { '[(`]|\$[{\[]' }))) { $tail = '[^;|&]*'; $open = '' }
+    $dir = 'dir\b<tail>(<open>-r|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
+    $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b<tail><open>-r|cp\s+-[a-zA-Z]*[rR]|grep\s<tail><open>-[a-zA-Z]*[rR]|ls\s<tail><open>-[a-zA-Z]*R|Get-ChildItem\b<tail><open>-r|gci\b<tail><open>-r|<dir>|Select-String\b<tail><open>-r)|["''](?<=[/-]c\s+.)<dir>'.Replace('<dir>', $dir).Replace('<tail>', $tail).Replace('<open>', $open)
+    if ($runText -match $recursive) {
         $holders = @(foreach ($t in ($shellText -split '[\s"''`;|&()<>,=]+')) {
             if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
             try { $p = Resolve-DsrPath $t } catch { continue }
