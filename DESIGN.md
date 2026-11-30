@@ -65,6 +65,7 @@ Dossier defines a small team of **roles**. Each person brings their own **agents
 | `reviewer` | Reviews for correctness; never reviews its own work. |
 | `researcher` | Finds out what's true, with sources. |
 | `writer` | Writes and edits documentation; every claim checked against the code. |
+| `designer` | Designs how things look, move and read, from tokens and sources; stops at the asset. |
 | `ops` | Runs and watches local services. |
 | `hr` | Creates and changes the agents themselves, in the roster only. |
 

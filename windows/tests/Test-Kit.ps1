@@ -1457,6 +1457,14 @@ try {
     Check 'the writer is installed with the writer contract' ((Get-Content -Raw "$fHome\agents\wren.md") -match '(?s)\A---\nname: wren.*## Role: writer.*Memory, in three layers')
     Check 'an enterprise home gets the writer by default' (Test-Path "$aHome\agents\wren.md")
 
+    # the designer role installs with its own contract
+    Agent 'mina'
+    Write-Registry @($acmeB, $widget, $betaOne, $gamma) -Products @($prod, $core) -Agents ([ordered]@{ source = '~/.dossier/agents'; roles = [ordered]@{ builder = 'bob'; designer = 'mina' } })
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync with a designer exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    Check 'the designer is installed with the designer contract' ((Get-Content -Raw "$fHome\agents\mina.md") -match '(?s)\A---\nname: mina.*## Role: designer.*Memory, in three layers')
+    Check 'an enterprise home gets the designer by default' (Test-Path "$aHome\agents\mina.md")
+
     # no agents in the registry: Dossier's links go
     Write-Registry @($acmeB, $widget, $betaOne, $gamma) -Products @($prod, $core)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
