@@ -394,7 +394,7 @@ try {
     }
     $text = ConvertTo-PathText (Expand-HomeVars (Hide-Pattern $command))
 
-    if (Test-Path -LiteralPath $cwd) { Set-Location -LiteralPath $cwd }
+    if (Test-Path -LiteralPath $cwd) { Set-Location -LiteralPath $cwd; [Environment]::CurrentDirectory = (Get-Location).ProviderPath }
 
     # Edit-only paths (a product path a client may read) stop commands that look like writes.
     $writes = '(?i)(^|[\s;|&(])((Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Move-Item|Copy-Item|Rename-Item|Clear-Content|ni|rm|rmdir|del|mv|cp|mkdir|touch|tee|truncate|ln|patch|git\s+(-C\s+\S+\s+)?(add|commit|push|pull|merge|rebase|reset|checkout|switch|restore|clean|apply|am|stash|cherry-pick|revert|rm|mv|init|clone))(?=\s|$)|sed\s+[^;|&]*-i)|(?<![0-9])>(?!&)'
@@ -441,14 +441,36 @@ try {
     $open = if ($ps) { '' } else { '(?:(?:\\|["''])-?)?' }
     if ($in.tool_name -notin 'Bash', 'PowerShell' -or ($runText -match '\n' -and $runText -match $(if ($ps) { '\(|@[''"]|\{|<#|,\s*(?:#|\r?\n)' } else { '[(`]|\$[{\[]' }))) { $tail = '[^;|&]*'; $open = '' }
     $dir = 'dir\b<tail>(<open>-r|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
-    $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b<tail><open>-r|cp\s+-[a-zA-Z]*[rR]|grep\s<tail><open>-[a-zA-Z]*[rR]|ls\s<tail><open>-[a-zA-Z]*R|Get-ChildItem\b<tail><open>-r|gci\b<tail><open>-r|<dir>|Select-String\b<tail><open>-r)|["''](?<=[/-]c\s+.)<dir>'.Replace('<dir>', $dir).Replace('<tail>', $tail).Replace('<open>', $open)
-    if ($runText -match $recursive) {
+    $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b<tail><open>-r|cp\s+-[a-zA-Z]*[rR]|grep\s<tail><open>-[a-zA-Z]*[rR]|ls\s<tail><open>-[a-zA-Z]*R|Get-ChildItem\b<tail><open>-r|gci\b<tail><open>-r|<dir>|Select-String\b<tail><open>-r)|["''](?<=[/-][ck]\s*.)<dir>'.Replace('<dir>', $dir).Replace('<tail>', $tail).Replace('<open>', $open)
+    # Text past the cap is too long to match in the hook's time, so it counts as recursive.
+    $long = $runText.Length -gt 5000
+    if ($long -or $runText -match $recursive) {
         $holders = @(foreach ($t in ($shellText -split '[\s"''`;|&()<>,=]+')) {
             if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
             try { $p = Resolve-DsrPath $t } catch { continue }
             if ($p -and (Test-Path -LiteralPath $p)) { $p }
         })
-        if (-not $holders.Count) { $holders = @(Resolve-DsrPath $cwd) }
+        # A recursive command runs from the session's folder unless it names an existing folder of
+        # its own: not an option's value, a /x switch, a searcher's pattern or a find expression.
+        $segs = @(if (-not $long -and $tail -ne '[^;|&]*') { [regex]::Matches((Expand-HomeVars (Hide-HeredocBody $command)), "(?:$recursive)$tail") })
+        $own = $segs.Count -gt 0
+        foreach ($m in $segs) {
+            $w = @($m.Value -split '[\s"''`;|&()<>,=]+' | Where-Object { $_ })
+            $search = $w[0] -match '(?i)(^|[\\/])(grep|egrep|fgrep|rg|ag|Select-String|sls)(\.exe)?$' -and -not @($w | Where-Object { $_ -match '(?i)^(-e|-f|--regexp|--file|-Patt|--files$|--type-list$)' }).Count
+            $find = $w[0] -match '(?i)(^|[\\/])find(\.exe)?$'
+            $named = $false
+            for ($i = 1; $i -lt $w.Count; $i++) {
+                $t = $w[$i]
+                if ($find -and $t -match '^[-!]') { break }
+                if ($t.StartsWith('-') -or $t -match '^(/[A-Za-z?](:\S*)?)+$' -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
+                if ($w[$i - 1] -match '(?i)^((?-i:-[ABCefgmtT])|--(glob|iglob|type|type-not|max-count|exclude|include|exclude-dir|pre|ignore-file)|-(Filter|Include|Exclude|Destination|Depth|Attributes|Pattern|Encoding|Context))$') { continue }
+                if ($search) { $search = $false; continue }
+                try { $p = Resolve-DsrPath (ConvertTo-PathText $t) } catch { continue }
+                if ($p -and (Test-Path -LiteralPath $p)) { $named = $true; break }
+            }
+            if (-not $named) { $own = $false }
+        }
+        if (-not $own) { $holders += Resolve-DsrPath $cwd }
         foreach ($p in $holders) {
             $h = Get-Holder $p
             if ($h) { Out-Deny ("dossier-shellguard: a recursive command from $p would reach $h. Point it at a narrower folder. " + ($why -f $h)) }

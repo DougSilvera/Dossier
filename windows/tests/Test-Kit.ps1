@@ -738,6 +738,33 @@ try {
         @{ n = 'dir /a/s, from above a denied root'; c = 'dir /a/s'; t = 'PowerShell'; d = $ws; want = 'deny' }
         @{ n = 'cmd /c "dir /b /s", from above a denied root'; c = 'cmd /c "dir /b /s"'; t = 'PowerShell'; d = $ws; want = 'deny' }
         @{ n = 'cmd //c "dir /b/s", from above a denied root'; c = 'cmd //c "dir /b/s"'; d = $ws; want = 'deny' }
+        @{ n = 'cmd /k "dir /s", from above a denied root'; c = 'cmd /k "dir /s"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'cmd /c"dir /s", from above a denied root'; c = 'cmd /c"dir /s"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'cmd /k "dir /s" of an allowed folder'; c = 'cmd /k "dir /s hub"'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        # another command naming a folder doesn't stand in for the session's folder
+        @{ n = 'Get-ChildItem -Recurse, then Get-Item of an allowed folder, from above a denied root'; c = 'Get-ChildItem -Recurse; Get-Item hub'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse piped, then echo of an allowed folder, from above a denied root'; c = 'Get-ChildItem -Recurse | Out-Null; echo hub'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'echo of an allowed folder, then Get-ChildItem -Recurse, from above a denied root'; c = 'echo hub; Get-ChildItem -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse of an allowed folder, then without one, from above a denied root'; c = 'Get-ChildItem hub -Recurse; Get-ChildItem -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Recurse -Filter naming an allowed folder, from above a denied root'; c = 'Get-ChildItem -Recurse -Filter hub'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'rg whose pattern names an allowed folder, from above a denied root'; c = 'rg hub'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r whose pattern names an allowed folder, from above a denied root'; c = 'grep -r hub'; d = $ws; want = 'deny' }
+        @{ n = 'find -name naming an allowed folder, from above a denied root'; c = 'find -name hub'; d = $ws; want = 'deny' }
+        @{ n = 'find -exec naming an allowed folder, from above a denied root'; c = 'find -exec cat hub ;'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of an allowed folder -Recurse'; c = 'Get-ChildItem hub -Recurse'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem -Path an allowed folder -Recurse'; c = 'Get-ChildItem -Path hub -Recurse'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem -Recurse of an allowed folder'; c = 'Get-ChildItem -Recurse hub'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'grep -rn in an allowed folder'; c = 'grep -rn x hub'; d = $ws; want = 'allow' }
+        @{ n = 'grep -rn with a quoted pattern in an allowed folder'; c = 'grep -rn "a b" hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg -e in an allowed folder'; c = 'rg -e x hub'; d = $ws; want = 'allow' }
+        @{ n = 'find in an allowed folder'; c = 'find hub -name x'; d = $ws; want = 'allow' }
+        @{ n = 'dir /s of an allowed folder'; c = 'dir /s hub'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        # a drive-relative path resolves against the session's folder, not the guard's own
+        @{ n = 'Get-ChildItem -Recurse of the current drive, from an allowed folder'; c = "Get-ChildItem $($tmp.Substring(0, 2)) -Recurse"; t = 'PowerShell'; want = 'allow' }
+        # past the length cap, a command counts as recursive
+        @{ n = 'a long command, from above a denied root'; c = 'echo ' + ('x' * 5100); t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a long command, from an allowed folder'; c = 'echo ' + ('x' * 5100); t = 'PowerShell'; want = 'allow' }
+        @{ n = 'a command just under the length cap, from above a denied root'; c = 'echo ' + ('x' * 4900); t = 'PowerShell'; d = $ws; want = 'allow' }
         # Bash strips quotes, so a quoted flag is still a flag
         @{ n = 'ls "-R", from above a denied root'; c = 'ls "-R"'; d = $ws; want = 'deny' }
         @{ n = 'ls ''-R'' ., from above a denied root'; c = 'ls ''-R'' .'; d = $ws; want = 'deny' }
