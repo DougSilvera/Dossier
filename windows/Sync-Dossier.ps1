@@ -14,6 +14,8 @@
 #     script added before (tracked in <home>\dossier.managed.json) are ever removed; a shared
 #     rule the home already had stays the user's. Ask rules it added before shared ask rules
 #     were retired are removed.
+#   - its home's settings.json has the dossier-statusline.ps1 status line (unless the home has
+#     a statusLine of its own) and subagentPromptCacheTtl "1h" (unless the home set its own).
 #   - its home's CLAUDE.md is the personal rules file, if the registry names one. A CLAUDE.md
 #     this script didn't write is left alone and reported.
 #   - client and product homes link the registry's sharedSkills from ~/.claude\skills, and
@@ -227,14 +229,27 @@ function Sync-Settings($Entry) {
     if (-not $has) { $groups += [ordered]@{ matcher = 'Bash|PowerShell'; hooks = @([ordered]@{ type = 'command'; command = $cmd }) } }
     $s.hooks.PreToolUse = $groups
 
+    # A statusLine whose command isn't dossier-statusline.ps1 is the user's and stays.
+    $cmd = 'pwsh -NoProfile -File "' + (Join-Path $PSScriptRoot 'dossier-statusline.ps1').Replace('\', '/') + '"'
+    $sl = if ($s.Contains('statusLine')) { $s.statusLine } else { $null }
+    $ownStatusLine = $null -eq $sl -or ($sl -is [System.Collections.IDictionary] -and [string]$sl.command -like '*dossier-statusline.ps1*')
+    if ($ownStatusLine) { $s.statusLine = [ordered]@{ type = 'command'; command = $cmd; refreshInterval = 30 } }
+    else { Write-Host "  note  $file has a statusLine dossier didn't write; left alone, so limits.json isn't written for this home" }
+
+    # Only a subagentPromptCacheTtl value this script set is ever changed.
+    $oldTtl = if (Test-Path -LiteralPath $managedFile) { [string](([IO.File]::ReadAllText($managedFile) | ConvertFrom-Json -AsHashtable).subagentPromptCacheTtl) } else { '' }
+    $ownTtl = -not $s.Contains('subagentPromptCacheTtl') -or $null -eq $s.subagentPromptCacheTtl -or ($oldTtl -and $s.subagentPromptCacheTtl -eq $oldTtl)
+    if ($ownTtl) { $s.subagentPromptCacheTtl = '1h' }
+
     $after = $s | ConvertTo-Json -Depth 32
     $m = [ordered]@{ deny = $deny; additionalDirectories = $dirs }
     if ($claimed.allow.Count) { $m.allow = $claimed.allow }
     if ($lead) { $m.agent = $lead }
+    if ($ownTtl) { $m.subagentPromptCacheTtl = '1h' }
     $managed = $m | ConvertTo-Json -Depth 4
     $managedNow = if (Test-Path -LiteralPath $managedFile) { [IO.File]::ReadAllText($managedFile) } else { '' }
     if ($after -ne $before -or $managed -ne $managedNow) {
-        $what = "update $file ($($deny.Count) deny rules, $($dirs.Count) additional dirs, $(if ($allow.Count) { "$($allow.Count) allow rules, " })guard hooks$(if ($lead) { ", main agent $lead" }))"
+        $what = "update $file ($($deny.Count) deny rules, $($dirs.Count) additional dirs, $(if ($allow.Count) { "$($allow.Count) allow rules, " })guard hooks$(if ($ownStatusLine) { ', status line' })$(if ($lead) { ", main agent $lead" }))"
         Step $what { Write-TextFile $file $after; Write-TextFile $managedFile $managed }
     }
 }

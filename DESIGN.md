@@ -104,6 +104,28 @@ Enforcement, strongest first:
 - **Shell guard false positives on prose.** It reads the whole command text, so a heredoc or script that merely contains a word like `find` or `tree` can trip the recursive-search check. Write long text with the file tools instead.
 - **Deny rules through links.** `cc` and the guard resolve links; whether Claude Code's own deny-rule matching does is untested. Open client work by its real path.
 
+## Usage limits
+
+Sync writes two more settings into each home's `settings.json` (an enterprise home only from your own terminal, like everything else):
+
+- **`statusLine`**: `{ "type": "command", "command": "pwsh -NoProfile -File \"<repo>/windows/dossier-statusline.ps1\"", "refreshInterval": 30 }`. `refreshInterval` re-runs it every 30 seconds, so it stays current while the lead waits on background agents and no events fire. A `statusLine` whose command isn't `dossier-statusline.ps1` is the user's: Sync leaves it and prints a note, and that home gets no `limits.json`.
+- **`subagentPromptCacheTtl: "1h"`**: subagents, workflows and other requests outside the main conversation keep their prompt cache for an hour instead of five minutes (Claude Code 2.1.242 or later). Tracked in `dossier.managed.json`; a value the home set itself stays.
+
+The status line script prints `5h 23% | 7d 41% | ctx 8%` (`--` for a figure Claude Code didn't send) and writes `<home>\dossier-gui\limits.json`, through a temp file and a rename, taking the home from the session's `CLAUDE_CONFIG_DIR` (unset means `~/.claude`), never from its input:
+
+```json
+{
+  "updated_at": "2026-11-30T15:04:05Z",
+  "session_id": "...",
+  "five_hour": { "used_percentage": 23.5, "resets_at": 1738425600 },
+  "seven_day": { "used_percentage": 41.2, "resets_at": 1738857600 },
+  "context_window": { "used_percentage": 8, "remaining_percentage": 92, "context_window_size": 200000 },
+  "cost": { "total_cost_usd": 0.01234 }
+}
+```
+
+`resets_at` is Unix epoch seconds. Claude Code sends `rate_limits` only to claude.ai subscribers, only after the session's first response, and drops a window once it resets; any figure it didn't send is `null`. Every session in a home writes the same file, so the limits are the account's latest and the context and cost are those of whichever session wrote last (`session_id`). The lead reads it before dispatching work, and later the console will. Other homes' deny rules already cover it, since they deny the whole home.
+
 ## Folder layout
 
 ```
@@ -147,11 +169,12 @@ Settings and `.mcp.json` are not inherited from parent folders, so client-wide M
 |---|---|
 | `Dossier.ps1` | Dot-source from `$PROFILE`: defines `cc`, `cc-<key>`, and a `claude` that goes through the launcher (opt out with `DOSSIER_NO_CLAUDE_SHIM=1`). Git Bash: `source dossier.bash`. |
 | `Invoke-Dossier.ps1` | The launcher. Picks the home that owns the folder, applies the refusals above, clears only the variables a session hands its children, never copies between homes. |
-| `Sync-Dossier.ps1` | Makes the machine match the registry: roots, homes, deny rules, `additionalDirectories`, shared allow rules (and removes the shared ask rules it added before they were retired), guard hooks, personal `CLAUDE.md`, shared skills, hub tables, client and product stubs. Dry run unless `-Apply`. Only removes rules it added (tracked in `<home>\dossier.managed.json`); never overwrites a `CLAUDE.md` it didn't write. Every file it rewrites keeps a timestamped `.bak`. Inside a Claude session it writes nothing into an enterprise entry's home or root (settings, agents, `CLAUDE.md`, skills, folders): it prints those steps as `skip`, says to run it from your own terminal, and exits 2. |
+| `Sync-Dossier.ps1` | Makes the machine match the registry: roots, homes, deny rules, `additionalDirectories`, shared allow rules (and removes the shared ask rules it added before they were retired), guard hooks, the usage status line and subagent cache TTL, personal `CLAUDE.md`, shared skills, hub tables, client and product stubs. Dry run unless `-Apply`. Only removes rules it added (tracked in `<home>\dossier.managed.json`); never overwrites a `CLAUDE.md` it didn't write. Every file it rewrites keeps a timestamped `.bak`. Inside a Claude session it writes nothing into an enterprise entry's home or root (settings, agents, `CLAUDE.md`, skills, folders): it prints those steps as `skip`, says to run it from your own terminal, and exits 2. |
 | `Test-Dossier.ps1` | Read-only doctor: logins, cross-home links, ancestor `CLAUDE.md`, deny rules, shared allow rules, guard hooks and whether their matchers cover what they guard, one entry's memory in another's home (including `formerRoots`), unregistered folders, product folders added since the last Sync, products blocked for an enterprise client, repos not cloned yet, leftover kit wiring. |
 | `Import-Dossier.ps1` | Clones a registered client's or product's `repos` into its root after a Sync, then runs the doctor. Dry run unless `-Apply`. Never touches an existing folder. |
 | `dossier-guard.ps1` | SessionStart hook. Silent to the person when everything matches; gives a based-on client session a model-only product note. |
 | `dossier-shellguard.ps1` | PreToolUse hook for Bash and PowerShell. Denies commands that reach a path the home's `Read` deny rules cover, and writes to a path it may only read. Asks before a delete that reaches outside `workspaceRoot` or names a path it can't resolve; silent otherwise. |
+| `dossier-statusline.ps1` | Status line command. Prints 5h, 7d and context %, and writes the home's `dossier-gui\limits.json` (see Usage limits). |
 | `tests/Test-Kit.ps1` | Checks against a throwaway `USERPROFILE` and a stub `claude`. |
 
 Setting up a home: `Sync-Dossier -Apply`, then `cc -a <key>` and `/login` as the expected account, then `Test-Dossier`.

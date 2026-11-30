@@ -51,6 +51,7 @@ Fill in each client's rules in `~/workspace/clients/<client>/CLAUDE.md`, which S
 | Clone a client's or product's repos | List them in the entry's `repos`, then `Import-Dossier -Key <key> -Apply` (dry run without `-Apply`). For an enterprise-seat client, run it from your own terminal. |
 | Change personal rules | Edit the `personalRules` file, then run `Sync-Dossier -Apply`. Never edit a home's `CLAUDE.md` directly. |
 | Share allow rules across homes | Add `"permissions": { "allow": [...] }` to the registry, then `Sync-Dossier -Apply`. Every home gets them, except an entry with `"sharedPermissions": false`. A rule a home already had stays its own; Sync removes only rules it added. Shared ask rules are retired, since the shell guard decides deletes: the registry rejects `ask`, and Sync removes the ask rules it added before. |
+| See usage limits | Nothing to do: `Sync-Dossier -Apply` gives every home a status line showing 5h, 7d and context %, writes the same figures to `<home>\dossier-gui\limits.json`, and sets subagents' prompt cache to one hour. A home with its own `statusLine` keeps it. See DESIGN.md, "Usage limits". |
 | Add an MCP server for one client | Inside that client's session: `claude mcp add --scope user ...` |
 | Move existing repos into a client root | Close every session, IDE and terminal using them, then move with `[IO.Directory]::Move` from your own terminal. See DESIGN.md, "Lessons". |
 

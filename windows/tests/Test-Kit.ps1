@@ -159,6 +159,57 @@ try {
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync is idempotent' ($r.Out -match 'In sync\.') $r.Out
 
+    # --- status line and subagent cache TTL: installed, tracked, and never clobbered
+    $fz = Read-Json "$tmp\.claude\settings.json"
+    Check 'status line installed' ($fz.statusLine.type -eq 'command' -and $fz.statusLine.command -match 'pwsh -NoProfile -File ".*/dossier-statusline\.ps1"' -and $fz.statusLine.refreshInterval -eq 30) ($fz.statusLine | ConvertTo-Json)
+    Check 'subagent cache TTL set and tracked' ($fz.subagentPromptCacheTtl -eq '1h' -and (Read-Json "$tmp\.claude\dossier.managed.json").subagentPromptCacheTtl -eq '1h')
+    $wzFile = "$tmp\.claude-homes\widgetco\settings.json"
+    $wz = Read-Json $wzFile; $wz.statusLine = [ordered]@{ type = 'command'; command = 'mine.sh' }; $wz.subagentPromptCacheTtl = '5m'
+    [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $wz = Read-Json $wzFile
+    Check 'a status line Sync didn''t write is left alone and reported' ($wz.statusLine.command -eq 'mine.sh' -and $r.Out -match 'note\s+\S*widgetco\\settings\.json has a statusLine dossier didn''t write') $r.Out
+    Check 'a TTL the user set is left alone and untracked' ($wz.subagentPromptCacheTtl -eq '5m' -and -not (Read-Json "$tmp\.claude-homes\widgetco\dossier.managed.json").Contains('subagentPromptCacheTtl'))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'a hand-set status line and TTL stay in sync' ($r.Out -match 'In sync\.') $r.Out
+    $wz.Remove('statusLine'); $wz.Remove('subagentPromptCacheTtl')
+    [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $wz = Read-Json $wzFile
+    Check 'once removed, both come back as dossier''s' ($wz.statusLine.command -match 'dossier-statusline' -and $wz.subagentPromptCacheTtl -eq '1h')
+    $wz.statusLine.command = $wz.statusLine.command.Replace('pwsh -NoProfile', 'pwsh'); $wz.statusLine.refreshInterval = 5
+    [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $wz = Read-Json $wzFile
+    Check 'dossier''s own status line is brought back to its current form' ($wz.statusLine.command -match '^pwsh -NoProfile -File' -and $wz.statusLine.refreshInterval -eq 30)
+
+    # --- status line script: writes limits.json in its own home, prints 5h / 7d / context
+    $slHome = "$tmp\sl-home"; New-Item -ItemType Directory -Path $slHome | Out-Null
+    $env:CLAUDE_CONFIG_DIR = $slHome
+    $full = '{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41.2,"resets_at":1738857600}},"context_window":{"used_percentage":8,"remaining_percentage":92,"context_window_size":200000},"cost":{"total_cost_usd":0.01234}}'
+    $r = Run 'dossier-statusline.ps1' @() $tmp $full
+    $lim = Read-Json "$slHome\dossier-gui\limits.json"
+    Check 'status line prints 5h, 7d and context' ($r.Code -eq 0 -and $r.Out -eq '5h 24% | 7d 41% | ctx 8%') "[$($r.Out)] $($r.Err)"
+    Check 'limits.json has the limits, context and cost' ($lim.five_hour.used_percentage -eq 23.5 -and $lim.five_hour.resets_at -eq 1738425600 -and $lim.seven_day.used_percentage -eq 41.2 -and $lim.seven_day.resets_at -eq 1738857600 -and $lim.context_window.used_percentage -eq 8 -and $lim.context_window.context_window_size -eq 200000 -and $lim.cost.total_cost_usd -eq 0.01234 -and $lim.session_id -eq 's1' -and $lim.updated_at) ($lim | ConvertTo-Json -Depth 5)
+    $r = Run 'dossier-statusline.ps1' @() $tmp '{"session_id":"s2","context_window":{"used_percentage":null},"cost":{"total_cost_usd":0}}'
+    $lim = Read-Json "$slHome\dossier-gui\limits.json"
+    Check 'without rate_limits the limit fields are null' ($r.Out -eq '5h -- | 7d -- | ctx --' -and $lim.session_id -eq 's2' -and $lim.five_hour.Contains('used_percentage') -and $null -eq $lim.five_hour.used_percentage -and $null -eq $lim.seven_day.resets_at -and $lim.cost.total_cost_usd -eq 0) "[$($r.Out)] $($lim | ConvertTo-Json -Depth 5)"
+    $r = Run 'dossier-statusline.ps1' @() $tmp '{"rate_limits":{"seven_day":{"used_percentage":50,"resets_at":1}}}'
+    $lim = Read-Json "$slHome\dossier-gui\limits.json"
+    Check 'one window absent on its own' ($r.Out -eq '5h -- | 7d 50% | ctx --' -and $null -eq $lim.five_hour.used_percentage -and $lim.seven_day.used_percentage -eq 50) $r.Out
+    $r = Run 'dossier-statusline.ps1' @() $tmp '{"rate_limits":{"five_hour":{"used_percentage":"abc"},"seven_day":{"used_percentage":{"x":1}}},"context_window":{"used_percentage":[1,2]}}'
+    Check 'wrong-typed percentages print -- and exit 0' ($r.Code -eq 0 -and $r.Out -eq '5h -- | 7d -- | ctx --') "[$($r.Out)] $($r.Err)"
+    $before = [IO.File]::ReadAllText("$slHome\dossier-gui\limits.json")
+    foreach ($bad in @('', 'not json', '[1,2]')) {
+        $r = Run 'dossier-statusline.ps1' @() $tmp $bad
+        Check "status line survives stdin '$bad'" ($r.Code -eq 0 -and $r.Out -eq '5h -- | 7d -- | ctx --' -and [IO.File]::ReadAllText("$slHome\dossier-gui\limits.json") -eq $before) "[$($r.Out)] $($r.Err)"
+    }
+    Check 'no temp files are left behind' (@(Get-ChildItem "$slHome\dossier-gui").Count -eq 1)
+    Remove-Item Env:\CLAUDE_CONFIG_DIR
+    $r = Run 'dossier-statusline.ps1' @() $tmp $full
+    Check 'with no CLAUDE_CONFIG_DIR it writes to ~/.claude' ($r.Code -eq 0 -and (Read-Json "$tmp\.claude\dossier-gui\limits.json").session_id -eq 's1')
+    Remove-Item -LiteralPath $slHome, "$tmp\.claude\dossier-gui" -Recurse -Force
+
     # --- inside a Claude session nothing is written to an enterprise home or root
     function Snap([string[]] $Dirs) {
         return (@($Dirs | ForEach-Object {
