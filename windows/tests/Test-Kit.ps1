@@ -14,7 +14,7 @@ function Check([string] $Name, [bool] $Ok, [string] $Detail = '') {
 . (Join-Path $win 'Dossier.Common.ps1')
 $m = [regex]::Match($DsrSessionVars, '^\^\((.+?)CLAUDE_CODE_\((.+)\)\)\$$')
 $sessionVars = @($m.Groups[1].Value.Split('|', [StringSplitOptions]::RemoveEmptyEntries)) + @($m.Groups[2].Value.Split('|') | ForEach-Object { "CLAUDE_CODE_$_" }) | Where-Object { $_ -ne 'CLAUDE_CODE_OAUTH_TOKEN' }
-$saveVars = @('USERPROFILE', 'CLAUDE_CODE_OAUTH_TOKEN') + $sessionVars + @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH')
+$saveVars = @('USERPROFILE', 'CLAUDE_CODE_OAUTH_TOKEN') + $sessionVars + @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH', 'DOSSIER_TEST_INJECT_AFTER_CHECK')
 $saved = @{}; foreach ($v in $saveVars) { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
 foreach ($v in $sessionVars + @('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL')) { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
 $env:DOSSIER_NO_ANCESTOR_WALK = '1'   # the kit may itself run under a Claude session
@@ -54,6 +54,19 @@ function Run([string] $Script, [string[]] $ScriptArgs = @(), [string] $Cwd = $tm
     $p.WaitForExit()
     return [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
 }
+function RunInProc([string] $Script, [string[]] $ScriptArgs = @()) {
+    $q = (@((Join-Path $win $Script)) + $ScriptArgs | ForEach-Object { if ($_ -match '^-[A-Za-z]+$') { $_ } else { "'" + $_.Replace("'", "''") + "'" } }) -join ' '
+    $psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
+    foreach ($a in @('-NoProfile', '-Command', "& $q; exit `$LASTEXITCODE")) { $psi.ArgumentList.Add($a) }
+    $psi.WorkingDirectory = $tmp
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+    $psi.UseShellExecute = $false
+    $p = [Diagnostics.Process]::Start($psi)
+    $p.StandardInput.Close()
+    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
+    $p.WaitForExit()
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
+}
 function RunExe([string] $Exe, [string[]] $ExeArgs, [string] $Cwd) {
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     foreach ($a in $ExeArgs) { $psi.ArgumentList.Add($a) }
@@ -64,6 +77,7 @@ function RunExe([string] $Exe, [string[]] $ExeArgs, [string] $Cwd) {
     $p.WaitForExit()
     return [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
 }
+function SyncSkipped([string[]] $ScriptArgs = @()) { return @(((Run 'Sync-Dossier.ps1' (@('-Json') + $ScriptArgs)).Out | ConvertFrom-Json).skipped) }
 function Read-Json([string] $Path) { return ([IO.File]::ReadAllText($Path) | ConvertFrom-Json -AsHashtable) }
 function Set-Login([string] $StateFile, [string] $Email) {
     [IO.File]::WriteAllText($StateFile, (@{ oauthAccount = @{ emailAddress = $Email; organizationUuid = 'org'; organizationName = 'Org' } } | ConvertTo-Json))
@@ -173,6 +187,7 @@ try {
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     $wz = Read-Json $wzFile
     Check 'a status line Sync didn''t write is left alone and reported' ($wz.statusLine.command -eq 'mine.sh' -and $r.Out -match 'note\s+\S*widgetco\\settings\.json has a statusLine dossier didn''t write') $r.Out
+    Check 'sync -Json lists the status line it left alone as skipped' (@(SyncSkipped @('-Scope', 'widgetco') | Where-Object { $_.path -ceq $wzFile -and $_.reason -match 'statusLine' }).Count -eq 1)
     Check 'a TTL the user set is left alone and untracked' ($wz.subagentPromptCacheTtl -eq '5m' -and -not (Read-Json "$tmp\.claude-homes\widgetco\dossier.managed.json").Contains('subagentPromptCacheTtl'))
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'a hand-set status line and TTL stay in sync' ($r.Out -match 'In sync\.') $r.Out
@@ -1262,6 +1277,7 @@ try {
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync with forks exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
     Check 'sync notes a client CLAUDE.md without products markers' ($r.Out -match 'note\s+.*widgetco\\CLAUDE\.md has no products markers') $r.Out
+    Check 'sync -Json lists that CLAUDE.md as skipped' (@(SyncSkipped @('-Scope', 'widgetco') | Where-Object { $_.path -ceq $wMd -and $_.reason -match 'no products markers' }).Count -eq 1)
     Set-Login "$tmp\.claude-homes\gamma\.claude.json" 'me@firm.test'
     $statusFile = "$wHome\dossier.products.json"
     $st = Read-Json $statusFile
@@ -1396,6 +1412,7 @@ try {
     Check 'a no-seat client home links to the firm home''s agents' ($wl.LinkType -and (Test-DsrSamePath ([string]@($wl.Target)[0]) "$fHome\agents") -and (Test-Path "$wHome\agents\rae.md"))
     Check 'a product home links too' ((Get-Item -LiteralPath "$coreHome\agents" -Force).LinkType -and (Test-Path "$coreHome\agents\rae.md"))
     Check 'Dossier''s old copies are replaced by the link' (-not (Test-Path "$fHome\agents\old.md"))
+    Check 'sync -Json lists a home with agents of its own as skipped' (@(SyncSkipped | Where-Object { $_.entry -ceq 'gamma' -and $_.path -ceq "$gHome\agents" -and $_.reason -ceq 'has agents of its own' }).Count -eq 1)
     Check 'a home with its own agent files isn''t linked' (-not (Get-Item -LiteralPath "$gHome\agents" -Force).LinkType -and (Test-Path "$gHome\agents\own.md") -and $r.Out -match "warn\s+.*gamma\\agents has agents of its own \(own\.md\)") $r.Out
     Check 'client main session is left alone' (-not (Read-Json "$wHome\settings.json").Contains('agent'))
     Check 'a linked home can opt into the lead' ((Read-Json "$tmp\.claude-homes\beta\settings.json").agent -eq 'chief')
@@ -1408,6 +1425,11 @@ try {
     Check 'doctor accepts the agents link' ($d.Out -match 'ok\s+\[widgetco\] agents: shared with the firm home' -and $d.Out -notmatch '\[widgetco\].*links into another home') $d.Out
     Check 'doctor flags a home that should be linked' ($d.Out -match "WARN\s+\[gamma\] agents folder isn't linked") $d.Out
     Remove-Item -Recurse "$gHome\agents"
+    $elsewhere = "$tmp\elsewhere"; New-Item -ItemType Directory -Path $elsewhere | Out-Null
+    New-Item -ItemType Junction -Path "$gHome\agents" -Target $elsewhere | Out-Null
+    $r = Run 'Sync-Dossier.ps1'
+    Check 'sync -Json lists an agents link left alone as skipped, as the text says' ($r.Out -match 'warn\s+.*gamma\\agents links to .*, not' -and @(SyncSkipped | Where-Object { $_.entry -ceq 'gamma' -and $_.action -ceq 'link' -and $_.path -ceq "$gHome\agents" -and $_.reason -match '^links to ' }).Count -eq 1) $r.Out
+    [IO.Directory]::Delete("$gHome\agents")
 
     # editing the roster: linked homes see it at once, enterprise copies wait for Sync
     Agent 'rae' 'Voice: very dry.'
@@ -1427,6 +1449,14 @@ try {
     [IO.File]::WriteAllText("$roster\rae.md", "---`nname: ray`ndescription: x`n---`nbody`n")
     $r = Run 'Sync-Dossier.ps1'
     Check 'sync skips an agent whose file names another agent' ($r.Out -match "warn\s+.*rae\.md says name: 'ray'") $r.Out
+    Check 'sync -Json lists that agent as skipped, with the path it would write' (@(SyncSkipped | Where-Object { $_.entry -ceq 'firm' -and $_.action -ceq 'write' -and $_.path -ceq "$fHome\agents\rae.md" -and $_.reason -match "is 'ray', not 'rae'" }).Count -eq 1)
+    Agent 'rae'
+    Agent 'rae' 'Voice: drier.'
+    $pv = (Run 'Sync-Dossier.ps1' @('-Json')).Out | ConvertFrom-Json
+    Agent 'rae' 'Voice: driest.'
+    $before = Snap @($fHome, $wHome, $aHome)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $pv.planHash)
+    Check 'sync: an agent file changed after the preview makes the old hash refuse, nothing written' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and (Snap @($fHome, $wHome, $aHome)) -eq $before) "$($r.Out) $($r.Err)"
     Agent 'rae'
 
     # dropping roles removes only Dossier's own files and settings
@@ -1721,7 +1751,7 @@ try {
     $all = @("$tmp\.claude-homes", $ws, "$tmp\.claude")
     $before = Snap $all
     $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply', '-PlanHash', ('0' * 64))
-    Check 'sync -Apply with a wrong hash refuses and writes nothing' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and $r.Out -eq '' -and (Snap $all) -eq $before) "$($r.Out) $($r.Err)"
+    Check 'sync -Apply with a wrong hash refuses and writes nothing' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and $r.Out -notmatch 'done' -and (Snap $all) -eq $before) "$($r.Out) $($r.Err)"
     Write-Registry @($acme, $wsRepo, (Client @{ key = 'extra'; root = '~/workspace/clients/extra' })) -Products @($core)
     $before = Snap $all
     $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply', '-PlanHash', $plans.firm.planHash)
@@ -1743,6 +1773,75 @@ try {
     $r = Run 'Sync-Dossier.ps1' @('-Apply', '-Json', '-PlanHash', $preview.planHash)
     $j = J $r
     Check 'sync -Apply -Json lists what was applied and the files are written' ($r.Code -eq 0 -and (PlanShape $j 'all') -and $j.planHash -ceq $preview.planHash -and $r.Err -match 'done\s+write' -and (Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md") -match 'Applied\.') "$($r.Out) $($r.Err)"
+
+    # the hash covers what a step writes
+    $wSet = "$tmp\.claude-homes\widgetco\settings.json"
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $ws0 = Read-Json $wSet
+    $s = Read-Json $wSet; $s.permissions.deny = @($s.permissions.deny | Select-Object -SkipLast 1); [IO.File]::WriteAllText($wSet, ($s | ConvertTo-Json -Depth 32))
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Json'))
+    Check 'sync: a dropped deny rule is one pending settings step' (@($preview.steps | Where-Object { $_.action -ceq 'update' -and $_.path -ceq $wSet }).Count -eq 1)
+    Check 'sync: unchanged state, same hash again' ((J (Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Json'))).planHash -ceq $preview.planHash)
+    Write-Registry @((With $acme @{ root = '~/workspace/clients/acme2' }), $wsRepo) -Products @($core)
+    $changed = J (Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Json'))
+    Check 'sync: new deny rules, the settings step is still the one step, a different hash' (@($changed.steps | Where-Object { $_.action -ceq 'update' -and $_.path -ceq $wSet }).Count -eq 1 -and $changed.planHash -cne $preview.planHash)
+    $before = Snap $all
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Apply', '-PlanHash', $preview.planHash)
+    Check 'sync: deny rules changed after the preview make the old hash refuse, nothing written' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and $r.Out -notmatch 'done' -and (Snap $all) -eq $before) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Apply', '-PlanHash', $preview.planHash)
+    Check 'sync: the old hash applies once the state matches the preview again' ($r.Code -eq 0 -and @((Read-Json $wSet).permissions.deny).Count -eq @($ws0.permissions.deny).Count) "$($r.Out) $($r.Err)"
+
+    # one pass: what changes between the check and the writes does not land
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPreviewed.`n")
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    $env:DOSSIER_TEST_INJECT_AFTER_CHECK = "$tmp\.dossier\personal.md"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
+    Remove-Item Env:\DOSSIER_TEST_INJECT_AFTER_CHECK
+    $wMdText = Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md"
+    Check 'sync: a change injected after the check does not land, the previewed plan is what is written' ($r.Code -eq 0 -and $wMdText -match 'Previewed\.' -and $wMdText -notmatch 'Injected') "$($r.Out) $($r.Err)"
+    $after = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    Check 'sync: the injected change is still pending for the next run' (@($after.steps | Where-Object { $_.action -ceq 'write' -and $_.path -ceq "$tmp\.claude-homes\widgetco\CLAUDE.md" }).Count -eq 1 -and $after.planHash -cne $preview.planHash)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`n")
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+
+    # a new home is planned whole, and each settings step prints its own file
+    Write-Registry @($acme, $wsRepo, (Client @{ key = 'newco'; root = '~/workspace/clients/newco' })) -Products @($core)
+    $nHome = "$tmp\.claude-homes\newco"
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Scope', 'newco', '-Json'))
+    Check 'sync: a new home is previewed with its settings, managed file and CLAUDE.md' (@($preview.steps | Where-Object { $_.path -in @("$nHome\settings.json", "$nHome\dossier.managed.json", "$nHome\CLAUDE.md") }).Count -eq 3 -and -not (Test-Path $nHome))
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'newco', '-Apply', '-PlanHash', $preview.planHash)
+    Check 'sync -Apply -PlanHash sets up a new home in one run: settings, managed file, CLAUDE.md' ($r.Code -eq 0 -and (Test-Path "$nHome\settings.json") -and (Test-Path "$nHome\dossier.managed.json") -and (Test-Path "$nHome\CLAUDE.md")) "$($r.Out) $($r.Err)"
+    Check 'sync -Apply -PlanHash: each settings step prints its own file in the plan and done lines' ($r.Out -match 'plan\s+update [^\r\n]*newco\\settings\.json \(' -and $r.Out -match 'done\s+update [^\r\n]*newco\\settings\.json \(' -and $r.Out -match 'plan\s+update [^\r\n]*newco\\dossier\.managed\.json \(rules' -and $r.Out -match 'done\s+update [^\r\n]*newco\\dossier\.managed\.json \(rules') $r.Out
+    Check 'sync: the new home is in sync after that one run' (@((J (Run 'Sync-Dossier.ps1' @('-Scope', 'newco', '-Json'))).steps).Count -eq 0)
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    Write-Registry @($acme, $wsRepo, (Client @{ key = 'procco'; root = '~/workspace/clients/procco' })) -Products @($core)
+    $pHome = "$tmp\.claude-homes\procco"
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Scope', 'procco', '-Json'))
+    $r = RunInProc 'Sync-Dossier.ps1' @('-Scope', 'procco', '-Apply', '-PlanHash', $preview.planHash)
+    Check 'sync -Apply -PlanHash run in-process (not -File) writes the home' ($r.Code -eq 0 -and $r.Err -notmatch 'not recognized' -and (Test-Path "$pHome\settings.json") -and (Test-Path "$pHome\dossier.managed.json") -and (Test-Path "$pHome\CLAUDE.md") -and @((J (Run 'Sync-Dossier.ps1' @('-Scope', 'procco', '-Json'))).steps).Count -eq 0) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    $s = Read-Json $wSet; $s.permissions.deny = @($s.permissions.deny | Select-Object -SkipLast 1); [IO.File]::WriteAllText($wSet, ($s | ConvertTo-Json -Depth 32))
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Json'))
+    (Get-Item $wSet).IsReadOnly = $true
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Apply', '-PlanHash', $preview.planHash)
+    (Get-Item $wSet).IsReadOnly = $false
+    Check 'sync -Apply -PlanHash: a step that fails prints no done for it, says so, exits 1' ($r.Code -eq 1 -and $r.Err -match 'Failed: update' -and $r.Out -notmatch 'done\s+update') "$($r.Out) $($r.Err)"
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nStray.`n")
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    $env:DOSSIER_TEST_INJECT_AFTER_CHECK = '1'
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
+    Remove-Item Env:\DOSSIER_TEST_INJECT_AFTER_CHECK
+    Check 'sync: the inject switch does nothing unless its value is the personal rules path' ($r.Code -eq 0 -and (Get-Content -Raw "$tmp\.dossier\personal.md") -notmatch 'Injected') "$($r.Out) $($r.Err)"
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`n")
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    Write-Registry @($acme, $wsRepo) -Products @($core) -Shared @('nope-skill')
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco')
+    Check 'sync -Json lists a missing shared skill as skipped, as the text says' ($r.Out -match "warn\s+shared skill .*nope-skill doesn't exist" -and @(SyncSkipped @('-Scope', 'widgetco') | Where-Object { $_.entry -ceq 'widgetco' -and $_.action -ceq 'link' -and $_.path -ceq "$tmp\.claude-homes\widgetco\skills\nope-skill" -and $_.reason -match "doesn't exist" }).Count -eq 1) $r.Out
+    Write-Registry @($acme, $wsRepo) -Products @($core)
 
     $t = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
     $tj = Run 'Test-Dossier.ps1' @('-Scope', 'firm', '-Json')
@@ -1766,12 +1865,30 @@ try {
     Write-Registry @($acme, (With $imp @{ repos = @(@{ remote = $src2; dir = 'ji-app' }, @{ remote = $src2; dir = 'ji-two' }) })) -Products @($core)
     $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash)
     Check 'import: a repo added after the preview makes the old hash refuse' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and -not (Test-Path $dest)) "$($r.Out) $($r.Err)"
+    Write-Registry @((With $acme @{ root = '~/workspace/clients/acme2' }), $imp) -Products @($core)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash)
+    Check 'import: a registry edit that changes what Sync writes makes the old hash refuse' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and -not (Test-Path $dest)) "$($r.Out) $($r.Err)"
     Write-Registry @($acme, $imp) -Products @($core)
     $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash, '-Json')
     $j = J $r
     Check 'import -Apply -Json with the matching hash clones and lists the clone' ($r.Code -eq 0 -and (PlanShape $j 'widgetco') -and @($j.steps | Where-Object { $_.action -ceq 'clone' }).Count -eq 1 -and (Test-Path "$dest\.git")) "$($r.Out) $($r.Err)"
     $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-PlanHash', $impHash)
     Check 'import -PlanHash without -Apply is refused' ($r.Code -eq 1 -and $r.Err -match '-PlanHash goes with -Apply') "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath $dest -Recurse -Force
+    $impHash2 = (J (Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Json'))).planHash
+    $r = RunInProc 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash2)
+    Check 'import -Apply -PlanHash run in-process (not -File) clones' ($r.Code -eq 0 -and $r.Err -notmatch 'not recognized' -and (Test-Path "$dest\.git")) "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath $dest -Recurse -Force
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nImport previewed.`n")
+    $impHash3 = (J (Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Json'))).planHash
+    $env:DOSSIER_TEST_INJECT_AFTER_CHECK = "$tmp\.dossier\personal.md"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash3)
+    Remove-Item Env:\DOSSIER_TEST_INJECT_AFTER_CHECK
+    $wMdText = Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md"
+    Check 'import: the change was injected after the check' ((Get-Content -Raw "$tmp\.dossier\personal.md") -match 'Injected\.') "$($r.Out) $($r.Err)"
+    Check 'import: a change between the check and the apply is not picked up, the previewed plan is written' ($r.Code -eq 0 -and (Test-Path "$dest\.git") -and $wMdText -match 'Import previewed\.' -and $wMdText -notmatch 'Injected') "$($r.Out) $($r.Err)"
+    Check 'import: the injected change is still pending for the next run' (@((J (Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Json'))).steps | Where-Object { $_.action -ceq 'write' -and $_.path -ceq "$tmp\.claude-homes\widgetco\CLAUDE.md" }).Count -eq 1)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`n")
     Write-Registry @($acme, $wsRepo) -Products @($core)
 
     # a link target outside the scope is not probed

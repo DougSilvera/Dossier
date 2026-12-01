@@ -17,8 +17,10 @@
 # from disk, and until then the new folders are denied wholesale.
 #
 # -Json prints {scope, planHash, steps, outOfScope, skipped} as the only stdout: the Sync steps,
-# then a clone step for each repo to clone; the text goes to stderr. -Apply -PlanHash <h> runs
-# nothing, and writes nothing, unless the plan of those Sync and clone steps still hashes to h.
+# then a clone step for each repo to clone; the text goes to stderr. -Apply -PlanHash <h> reads the
+# registry once, hands it and the clone steps to a single Sync run, and that run writes nothing
+# and clones nothing unless its plan, the clone steps included, hashes to h; then it applies that
+# same plan.
 
 param([Parameter(Mandatory)] [string] $Key, [switch] $Apply, [string] $Scope = 'all', [switch] $Json, [string] $PlanHash = '')
 $ErrorActionPreference = 'Stop'
@@ -59,25 +61,23 @@ function Get-ClonePlan {
     }
 }
 
+$clonePlan = @(Get-ClonePlan)
+$cloneSteps = @($clonePlan | Where-Object State -eq 'todo' | ForEach-Object { [ordered]@{ entry = $entry.Key; action = 'clone'; path = $_.Dest } })
+
 function Invoke-Sync([bool] $Live, [switch] $Capture) {
     $global:LASTEXITCODE = 0
-    $out = & "$PSScriptRoot\Sync-Dossier.ps1" -Apply:$Live -Scope $Scope -Json:$Capture
+    $out = & "$PSScriptRoot\Sync-Dossier.ps1" -Apply:$Live -Scope $Scope -Json:$Capture -Registry $reg -PlanHash $PlanHash -ExtraSteps $cloneSteps
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 2) { Write-DsrErr 'Sync-Dossier failed; nothing cloned.'; exit 1 }
     if ($Capture) { return (($out -join "`n") | ConvertFrom-Json) }
 }
 
 Write-Host "Import $what into $root$(if (-not $Apply) { '  (dry run; -Apply to make changes)' })"
-if ($PlanHash) {
-    $pre = Invoke-Sync $false -Capture
-    $now = Get-DsrPlanHash (@($pre.steps) + @(Get-ClonePlan | Where-Object State -eq 'todo' | ForEach-Object { [ordered]@{ entry = $entry.Key; action = 'clone'; path = $_.Dest } }))
-    if ($now -ine $PlanHash) { Write-DsrErr "Refused: the plan changed since it was previewed (hash $now, expected $PlanHash). Nothing was run; preview again."; exit 1 }
-}
 Write-Host '-- Sync-Dossier'
 $sync = Invoke-Sync $Apply -Capture:$Json
 
 Write-Host '-- repos'
 $failed = 0; $steps = @(); $skips = @()
-foreach ($c in @(Get-ClonePlan)) {
+foreach ($c in $clonePlan) {
     $step = [ordered]@{ entry = $entry.Key; action = 'clone'; path = $c.Dest }
     if ($c.State -eq 'cloned') { Write-Host "  ok    $($c.Dest) already cloned"; continue }
     if ($c.State -eq 'blocked') { Write-Host "  skip  $($c.Dest) exists but isn't a git repo; move it aside and rerun"; $skips += [ordered]@{ entry = $entry.Key; action = 'clone'; path = $c.Dest; reason = "exists but isn't a git repo" }; $failed++; continue }
@@ -92,7 +92,7 @@ if ($Apply) {
 }
 if ($Json) {
     $all = @($sync.steps) + $steps
-    [ordered]@{ scope = $Scope; planHash = (Get-DsrPlanHash $all); steps = $all; outOfScope = @($sync.outOfScope); skipped = @($sync.skipped) + $skips } | ConvertTo-Json -Depth 5
+    [ordered]@{ scope = $Scope; planHash = $sync.planHash; steps = $all; outOfScope = @($sync.outOfScope); skipped = @($sync.skipped) + $skips } | ConvertTo-Json -Depth 5
 }
 if ($failed) { exit 1 }
 exit 0

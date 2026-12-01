@@ -51,10 +51,11 @@ function Test-DsrPowerShell7 { return ($PSVersionTable.PSVersion.Major -ge 7) }
 
 function Write-DsrErr([string] $Message) { [Console]::Error.WriteLine($Message) }
 
-# SHA-256 (hex) of the plan's steps as compact JSON, each step reduced to entry, action and path
-# and the steps sorted ordinally, so the order a run happened to find them in doesn't matter.
+# SHA-256 (hex) of the plan's steps as compact JSON, each step reduced to entry, action, path and
+# the digest of what it writes, and the steps sorted ordinally, so the order a run happened to find
+# them in doesn't matter.
 function Get-DsrPlanHash($Steps) {
-    $lines = [string[]]@($Steps | ForEach-Object { [ordered]@{ entry = [string]$_.entry; action = [string]$_.action; path = [string]$_.path } | ConvertTo-Json -Compress })
+    $lines = [string[]]@($Steps | ForEach-Object { [ordered]@{ entry = [string]$_.entry; action = [string]$_.action; path = [string]$_.path; digest = [string]$_.digest } | ConvertTo-Json -Compress })
     [Array]::Sort($lines, [StringComparer]::Ordinal)
     $bytes = [Text.Encoding]::UTF8.GetBytes('[' + ($lines -join ',') + ']')
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
