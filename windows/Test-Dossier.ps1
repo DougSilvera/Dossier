@@ -1,10 +1,15 @@
 # Test-Dossier.ps1 - read-only doctor. Exit 0 when nothing is FAIL, 1 otherwise.
 #
-#   pwsh -File Test-Dossier.ps1 [-Scope all|firm|<entry key>]
+#   pwsh -File Test-Dossier.ps1 [-Scope all|firm|<entry key>] [-Json]
 #
 # -Scope limits what the run reads, as in Sync-Dossier: firm checks every entry that isn't an
 # enterprise seat and only looks at an enterprise entry's text (its registry paths, and the folders
 # above its root); an entry key checks that entry alone.
+#
+# -Json prints {scope, findings:[{level, entry, message}]} as the only stdout: one finding for each
+# line the text output prints (level ok, WARN or FAIL), entry null when it isn't about one entry.
+# The text goes to stderr and the exit code is unchanged. There is no -PlanHash: the doctor writes
+# nothing.
 #
 # FAIL  a home logged in to the wrong account; a home that links into another home; a CLAUDE.md
 #       above a client or product root (it would load into every session there); missing deny
@@ -17,18 +22,23 @@
 #       reads; registered repos not cloned yet; a based-on client with no product status; a fork
 #       that shares no commit with its product repo; leftover claude-multi-account-kit wiring.
 
-param([string] $Scope = 'all')
+param([string] $Scope = 'all', [switch] $Json)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Dossier.Common.ps1"
 if (-not (Test-DsrPowerShell7)) { Write-DsrErr 'Test-Dossier needs PowerShell 7 (pwsh).'; exit 1 }
+if ($Json) { function Write-Host { [Console]::Error.WriteLine("$args") } }
 
 $script:fails = 0
+$script:findings = @()
 function Report([string] $Level, [string] $Text) {
     if ($Level -eq 'FAIL') { $script:fails++ }
+    $m = [regex]::Match($Text, '^\[([^\]]+)\] (.*)$')
+    $script:findings += [ordered]@{ level = $Level; entry = $(if ($m.Success) { $m.Groups[1].Value } else { $null }); message = $(if ($m.Success) { $m.Groups[2].Value } else { $Text }) }
     Write-Host ('{0,-5} {1}' -f $Level, $Text)
 }
+function Write-Findings { if ($Json) { [ordered]@{ scope = $Scope; findings = @($script:findings) } | ConvertTo-Json -Depth 4 } }
 
-try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; exit 1 }
+try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; Write-Findings; exit 1 }
 Report 'ok' "registry $($reg.Path): $($reg.Entries.Count) entries$(if ($Scope -ine 'all') { ", scope $Scope" })"
 $homes = @($reg.Entries | ForEach-Object Home)
 $scopeKeys = @($scopeEntries | ForEach-Object Key)
@@ -177,6 +187,7 @@ if ($wide -and (Test-DsrScoped $reg.WorkspaceRoot)) {
 $kit = Join-Path (Get-DsrUserHome) '.claude-accounts.json'
 if ($wide -and (Test-DsrScoped $kit)) { Report 'WARN' "$kit (claude-multi-account-kit) still exists; its cc copies ~/.claude settings and CLAUDE.md into other homes. Retire it." }
 
+Write-Findings
 if ($script:fails) { Write-Host "$($script:fails) FAIL"; exit 1 }
 Write-Host 'No FAIL.'
 exit 0

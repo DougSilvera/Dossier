@@ -11,7 +11,9 @@ function Check([string] $Name, [bool] $Ok, [string] $Detail = '') {
     if ($Ok) { $script:pass++ } else { $script:fail++; Write-Host "FAIL $Name $Detail" -ForegroundColor Red }
 }
 
-$sessionVars = 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN'
+. (Join-Path $win 'Dossier.Common.ps1')
+$m = [regex]::Match($DsrSessionVars, '^\^\((.+?)CLAUDE_CODE_\((.+)\)\)\$$')
+$sessionVars = @($m.Groups[1].Value.Split('|', [StringSplitOptions]::RemoveEmptyEntries)) + @($m.Groups[2].Value.Split('|') | ForEach-Object { "CLAUDE_CODE_$_" }) | Where-Object { $_ -ne 'CLAUDE_CODE_OAUTH_TOKEN' }
 $saveVars = @('USERPROFILE', 'CLAUDE_CODE_OAUTH_TOKEN') + $sessionVars + @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH')
 $saved = @{}; foreach ($v in $saveVars) { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
 foreach ($v in $sessionVars + @('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL')) { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
@@ -1656,8 +1658,8 @@ try {
 
     # import: its own scope's Sync, the key must be inside it
     Write-Registry @($acme, $wsRepo) -Products @($core)
-    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'firm')
     $before = Snap @($aHome, $aRoot)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'firm')
     Check 'import refuses an enterprise key under firm' ($r.Code -eq 1 -and $r.Err -match 'Rerun with -Scope acme' -and $r.Out -eq '') "$($r.Out) $($r.Err)"
     foreach ($s in @(@(), @('-Scope', 'all'), @('-Scope', 'widgetco'))) {
         $r = Run 'Import-Dossier.ps1' (@('-Key', 'acme', '-Apply') + $s)
@@ -1680,6 +1682,96 @@ try {
     [IO.File]::WriteAllText($env:DOSSIER_CONFIG, ([IO.File]::ReadAllText($env:DOSSIER_CONFIG).Replace('~/workspace/hub', '~/hubabove')))
     $r = RunExe 'pwsh' @('-NoProfile', '-File', "$repoCopy\windows\Sync-Dossier.ps1", '-Scope', 'acme') $tmp
     Check 'scope acme with the hub above the repo reads its own templates' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Err -eq '') "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    # -Json and -PlanHash
+    function J($r) { try { return ($r.Out | ConvertFrom-Json -AsHashtable) } catch { return $null } }
+    function PlanShape($j, [string] $Scope) {
+        return ($j -and ((@($j.Keys) | Sort-Object) -join ',') -ceq 'outOfScope,planHash,scope,skipped,steps' -and $j.scope -ceq $Scope -and $j.planHash -match '^[0-9a-f]{64}$' -and
+            @($j.steps | Where-Object { ((@($_.Keys) | Sort-Object) -join ',') -cne 'action,entry,path' }).Count -eq 0 -and
+            @($j.skipped | Where-Object { ((@($_.Keys) | Sort-Object) -join ',') -cne 'action,entry,path,reason' }).Count -eq 0)
+    }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $r = Run 'Sync-Dossier.ps1' @('-Json')
+    $j = J $r
+    Check 'sync -Json when in sync: no steps' ($r.Code -eq 0 -and (PlanShape $j 'all') -and @($j.steps).Count -eq 0 -and $r.Err -match 'In sync\.') "$($r.Out) $($r.Err)"
+    $inSyncHash = $j.planHash
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPlanned.`n")
+    $plans = @{}
+    foreach ($s in 'firm', 'widgetco', 'acme', 'all') {
+        $r = Run 'Sync-Dossier.ps1' @('-Scope', $s, '-Json')
+        $plans[$s] = J $r
+        Check "sync -Json -Scope ${s}: one JSON document, the spec shape, text on stderr, exit 0" ($r.Code -eq 0 -and (PlanShape $plans[$s] $s) -and @($plans[$s].steps).Count -gt 0 -and $r.Err -match 'plan\s+write') "$($r.Out) $($r.Err)"
+    }
+    $stepEntries = @{}; foreach ($s in $plans.Keys) { $stepEntries[$s] = (@($plans[$s].steps | ForEach-Object { $_.entry } | Sort-Object -Unique) -join ',') }
+    Check 'sync -Json: each scope lists only its own entries' ($stepEntries.firm -ceq 'coreprod,firm,widgetco' -and $stepEntries.widgetco -ceq 'widgetco' -and $stepEntries.acme -ceq 'acme' -and $stepEntries.all -ceq 'acme,coreprod,firm,widgetco') ($stepEntries | ConvertTo-Json -Compress)
+    Check 'sync -Json: outOfScope names the enterprise entries the scope left out' (($plans.firm.outOfScope -join ',') -ceq 'acme' -and ($plans.widgetco.outOfScope -join ',') -ceq 'acme' -and @($plans.acme.outOfScope).Count -eq 0 -and @($plans.all.outOfScope).Count -eq 0)
+    Check 'sync -Json: a step carries the verb and the path' (@($plans.widgetco.steps | Where-Object { $_.action -ceq 'write' -and $_.path -ceq "$tmp\.claude-homes\widgetco\CLAUDE.md" }).Count -eq 1)
+    $again = J (Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Json'))
+    Check 'sync -Json: the same state hashes the same twice' ($again.planHash -ceq $plans.firm.planHash)
+    Check 'sync -Json: a different plan hashes differently' ($plans.firm.planHash -cne $plans.widgetco.planHash -and $plans.firm.planHash -cne $inSyncHash)
+    $env:CLAUDECODE = '1'
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Json')
+    $j = J $r
+    Remove-Item Env:\CLAUDECODE
+    Check 'sync -Json in a session: exit 2, no steps, the skipped steps say why' ($r.Code -eq 2 -and (PlanShape $j 'acme') -and @($j.steps).Count -eq 0 -and @($j.skipped).Count -gt 0 -and @($j.skipped | Where-Object { $_.reason -notmatch 'Claude session' }).Count -eq 0) "$($r.Out) $($r.Err)"
+
+    $r = Run 'Sync-Dossier.ps1' @('-PlanHash', $plans.firm.planHash)
+    Check 'sync -PlanHash without -Apply is refused' ($r.Code -eq 1 -and $r.Err -match '-PlanHash goes with -Apply') "$($r.Out) $($r.Err)"
+    $all = @("$tmp\.claude-homes", $ws, "$tmp\.claude")
+    $before = Snap $all
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply', '-PlanHash', ('0' * 64))
+    Check 'sync -Apply with a wrong hash refuses and writes nothing' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and $r.Out -eq '' -and (Snap $all) -eq $before) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo, (Client @{ key = 'extra'; root = '~/workspace/clients/extra' })) -Products @($core)
+    $before = Snap $all
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply', '-PlanHash', $plans.firm.planHash)
+    Check 'sync: a registry entry added after the preview makes the old hash refuse, nothing written' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and (Snap $all) -eq $before -and -not (Test-Path "$tmp\.claude-homes\extra")) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    Check 'sync: apply leaves nothing to plan' (@($preview.steps).Count -eq 0 -and $preview.planHash -ceq $inSyncHash)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPlanned again.`n")
+    $before = Snap $all
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
+    Check 'sync: a file changed after the preview makes the old hash refuse, nothing written' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and (Snap $all) -eq $before) "$($r.Out) $($r.Err)"
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash.ToUpperInvariant())
+    Check 'sync: the matching hash applies' ($r.Code -eq 0 -and $r.Out -match 'done\s+write' -and (Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md") -match 'Planned again\.') "$($r.Out) $($r.Err)"
+    Check 'sync: that was the whole plan' (@((J (Run 'Sync-Dossier.ps1' @('-Json'))).steps).Count -eq 0)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nApplied.`n")
+    $preview = J (Run 'Sync-Dossier.ps1' @('-Json'))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-Json', '-PlanHash', $preview.planHash)
+    $j = J $r
+    Check 'sync -Apply -Json lists what was applied and the files are written' ($r.Code -eq 0 -and (PlanShape $j 'all') -and $j.planHash -ceq $preview.planHash -and $r.Err -match 'done\s+write' -and (Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md") -match 'Applied\.') "$($r.Out) $($r.Err)"
+
+    $t = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    $tj = Run 'Test-Dossier.ps1' @('-Scope', 'firm', '-Json')
+    $j = J $tj
+    $textLevels = @($t.Out -split "`r?`n" | ForEach-Object { if ($_ -match '^(ok|WARN|FAIL)\s') { $Matches[1] } }) -join ','
+    Check 'test -Json: one JSON document {scope, findings} with the same levels as the text' ($j -and ((@($j.Keys) | Sort-Object) -join ',') -ceq 'findings,scope' -and $j.scope -ceq 'firm' -and (@($j.findings | ForEach-Object { $_.level }) -join ',') -ceq $textLevels -and $tj.Code -eq $t.Code -and $tj.Err -match 'No FAIL') "$($tj.Out) $($tj.Err)"
+    Check 'test -Json: findings have level, entry and message, with the entry split from the text' (@($j.findings | Where-Object { ((@($_.Keys) | Sort-Object) -join ',') -cne 'entry,level,message' }).Count -eq 0 -and @($j.findings | Where-Object { $_.level -ceq 'ok' -and $_.entry -ceq 'widgetco' -and $_.message -ceq 'deny rules in place' }).Count -eq 1 -and @($j.findings | Where-Object { $_.level -ceq 'WARN' }).Count -gt 0)
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'nope', '-Json')
+    $j = J $r
+    Check 'test -Json: a registry failure is a FAIL finding, exit 1' ($r.Code -eq 1 -and $j.findings[0].level -ceq 'FAIL' -and $null -eq $j.findings[0].entry -and $j.findings[0].message -match "unknown scope 'nope'") "$($r.Out) $($r.Err)"
+
+    $imp = [ordered]@{ key = 'widgetco'; name = 'WidgetCo'; root = '~/workspace/clients/widgetco'; seat = 'none'; expectEmail = 'me@firm.test'; repos = @(@{ remote = $src2; dir = 'ji-app' }) }
+    Write-Registry @($acme, $imp) -Products @($core)
+    $dest = "$ws\clients\widgetco\ji-app"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Json')
+    $j = J $r
+    Check 'import -Json: the clone step is a step, the shape holds, nothing cloned' ($r.Code -eq 0 -and (PlanShape $j 'widgetco') -and @($j.steps | Where-Object { $_.action -ceq 'clone' -and $_.entry -ceq 'widgetco' -and $_.path -ceq $dest }).Count -eq 1 -and -not (Test-Path $dest) -and $r.Err -match 'plan\s+clone') "$($r.Out) $($r.Err)"
+    $impHash = $j.planHash
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', ('0' * 64))
+    Check 'import -Apply with a wrong hash refuses before running anything' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and $r.Out -notmatch 'done' -and -not (Test-Path $dest)) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, (With $imp @{ repos = @(@{ remote = $src2; dir = 'ji-app' }, @{ remote = $src2; dir = 'ji-two' }) })) -Products @($core)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash)
+    Check 'import: a repo added after the preview makes the old hash refuse' ($r.Code -eq 1 -and $r.Err -match 'plan changed' -and -not (Test-Path $dest)) "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $imp) -Products @($core)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-Apply', '-PlanHash', $impHash, '-Json')
+    $j = J $r
+    Check 'import -Apply -Json with the matching hash clones and lists the clone' ($r.Code -eq 0 -and (PlanShape $j 'widgetco') -and @($j.steps | Where-Object { $_.action -ceq 'clone' }).Count -eq 1 -and (Test-Path "$dest\.git")) "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco', '-PlanHash', $impHash)
+    Check 'import -PlanHash without -Apply is refused' ($r.Code -eq 1 -and $r.Err -match '-PlanHash goes with -Apply') "$($r.Out) $($r.Err)"
     Write-Registry @($acme, $wsRepo) -Products @($core)
 
     # a link target outside the scope is not probed

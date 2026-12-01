@@ -31,22 +31,33 @@
 # enterprise seat, plus the hub table; enterprise entries are listed, never read), or one entry's
 # key. Only all and firm write the hub's engagement table. A run never reads, lists or writes a
 # path outside its scope.
+#
+# -Json prints the plan as the only stdout, {scope, planHash, steps, outOfScope, skipped}; the text
+# goes to stderr and exit codes are unchanged. Dry run, it is the plan; with -Apply, what was
+# applied. planHash hashes the listed steps (entry, action, path), not what they write. -Apply
+# -PlanHash <h> plans again first and refuses, writing nothing, if that dry-run plan's hash isn't h.
 
-param([switch] $Apply, [string] $Scope = 'all')
+param([switch] $Apply, [string] $Scope = 'all', [switch] $Json, [string] $PlanHash = '')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Dossier.Common.ps1"
 if (-not (Test-DsrPowerShell7)) { Write-DsrErr 'Sync-Dossier needs PowerShell 7 (pwsh).'; exit 1 }
+if ($PlanHash -and -not $Apply) { Write-DsrErr '-PlanHash goes with -Apply: it checks the plan before writing.'; exit 1 }
+$script:quiet = $false
+if ($Json -or $PlanHash) { function Write-Host { if ($script:quiet) { return }; if ($Json) { [Console]::Error.WriteLine("$args") } else { Microsoft.PowerShell.Utility\Write-Host @args } } }
 
 try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Write-DsrErr $_.Exception.Message; exit 1 }
 $templates = Join-Path (Split-Path $PSScriptRoot -Parent) 'templates'
-$script:changes = 0
 $script:inside = Test-DsrInsideClaude
-$script:blocked = $false
-$script:skipped = @()
 
-function Step([string] $What, [scriptblock] $Do) {
-    if ($script:blocked) { $script:skipped += $script:entryKey; Write-Host "  skip  $What (enterprise seat, Claude session)"; return }
+function Skip([string] $Action, [string] $Path, [string] $Reason) {
+    $script:skips += [ordered]@{ entry = $script:entryKey; action = $Action; path = $Path; reason = $Reason }
+}
+
+function Step([string] $What, [scriptblock] $Do, [string] $Path) {
+    $action = ($What -split ' ', 2)[0]
+    if ($script:blocked) { $script:skipped += $script:entryKey; Skip $action $Path 'enterprise seat, Claude session'; Write-Host "  skip  $What (enterprise seat, Claude session)"; return }
     $script:changes++
+    $script:steps += [ordered]@{ entry = $script:entryKey; action = $action; path = $Path }
     if ($Apply) { & $Do; Write-Host "  done  $What" } else { Write-Host "  plan  $What" }
 }
 
@@ -85,25 +96,25 @@ function Sync-ClientProductsMd($Entry) {
         return
     }
     $next = $cur.Substring(0, $i + $script:ProductsBegin.Length) + "`n" + (Get-ClientProductsSection $Entry) + $cur.Substring($j)
-    if ($next -ne $cur) { Step "write Products section in $file" { Write-DsrScoped $file $next } }
+    if ($next -ne $cur) { Step "write Products section in $file" { Write-DsrScoped $file $next } $file }
 }
 
 $script:status = @{}
 function Sync-ProductStatus($Entry) {
     $file = Get-DsrStatusFile $Entry
     if (-not $Entry.BasedOn.Count) {
-        if (Test-DsrScoped $file) { Step "remove $file (no longer based on a product)" { Remove-DsrScoped $file } }
+        if (Test-DsrScoped $file) { Step "remove $file (no longer based on a product)" { Remove-DsrScoped $file } $file }
         return
     }
     # Working this out reads the client's repos; for an enterprise seat that happens only outside
     # a Claude session.
-    if ($Entry.Seat -eq 'enterprise' -and $script:inside) { $script:skipped += $Entry.Key; Write-Host "  skip  product status for '$($Entry.Key)': an enterprise client's repos are read only from your own terminal"; return }
+    if ($Entry.Seat -eq 'enterprise' -and $script:inside) { $script:skipped += $Entry.Key; Skip 'write' $file 'enterprise seat, Claude session'; Write-Host "  skip  product status for '$($Entry.Key)': an enterprise client's repos are read only from your own terminal"; return }
     $data = @(Get-DsrProductStatus $reg $Entry)
     $script:status[$Entry.Key] = $data
     $text = [ordered]@{ syncedAt = (Get-Date -Format 'yyyy-MM-dd HH:mm'); products = $data } | ConvertTo-Json -Depth 10
     $stamp = '"syncedAt": "[^"]*"'
     if ((Test-DsrScoped $file) -and ((Read-DsrScoped $file) -replace $stamp, '') -eq ($text -replace $stamp, '')) { return }
-    Step "write $file (product status)" { Write-DsrScoped $file $text -NoBackup }
+    Step "write $file (product status)" { Write-DsrScoped $file $text -NoBackup } $file
 }
 
 function Sync-Agents($Entry) {
@@ -117,12 +128,12 @@ function Sync-Agents($Entry) {
         if ($fm['name'] -cne $a.Name) { Write-Host "  warn  $($a.Source) says name: '$($fm['name'])', but the registry calls it '$($a.Name)'; skipped"; continue }
         $dst = Join-Path $dir "$($a.Name).md"; $keep += $dst
         $text = Get-DsrInstalledAgent $a
-        if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $text) { Step "write $dst ($($a.Role))" { Write-DsrScoped $dst $text -NoBackup } }
+        if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $text) { Step "write $dst ($($a.Role))" { Write-DsrScoped $dst $text -NoBackup } $dst }
     }
     if (Test-DsrScoped $dir) {
         foreach ($f in @(Get-DsrScopedChildren $dir -Filter '*.md' -File)) {
             if ($f.FullName -notin $keep -and (Read-DsrScoped $f.FullName).Contains($script:DsrAgentMarker)) {
-                Step "remove $($f.FullName) (no longer in this home's roles)" { Remove-DsrScoped $f.FullName }
+                Step "remove $($f.FullName) (no longer in this home's roles)" { Remove-DsrScoped $f.FullName } $f.FullName
             }
         }
     }
@@ -134,7 +145,7 @@ function Sync-AgentsLink($Entry) {
     $item = Get-DsrScopedItem $dir
     $isOurLink = $item -and $item.LinkType -and (Test-DsrScopedSamePath ([string]@($item.Target)[0]) $target)
     if (-not $reg.Agents) {
-        if ($isOurLink) { Step "unlink $dir (no agents in the registry)" { Remove-DsrScoped $dir -Link } }
+        if ($isOurLink) { Step "unlink $dir (no agents in the registry)" { Remove-DsrScoped $dir -Link } $dir }
         return
     }
     if ($isOurLink) { return }
@@ -148,13 +159,13 @@ function Sync-AgentsLink($Entry) {
             Remove-DsrScoped $dir -Link
             New-DsrScopedDir $target
             New-DsrScopedJunction $dir $target
-        }
+        } $dir
         return
     }
     Step "link $dir -> $target" {
         New-DsrScopedDir $target
         New-DsrScopedJunction $dir $target
-    }
+    } $dir
 }
 
 $script:SkillName = 'dossier-product'
@@ -164,14 +175,14 @@ function Sync-ProductSkill($Entry) {
     $dst = Join-Path $dir 'SKILL.md'
     $want = (Read-DsrScoped $src)
     if ($Entry.BasedOn.Count) {
-        if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $want) { Step "write $dst" { Write-DsrScoped $dst $want -NoBackup } }
+        if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $want) { Step "write $dst" { Write-DsrScoped $dst $want -NoBackup } $dst }
     } elseif ((Test-DsrScoped $dst) -and (Read-DsrScoped $dst).Contains($script:DsrManagedMarker)) {
-        Step "remove $dir (no longer based on a product)" { Remove-DsrScoped $dir -Recurse }
+        Step "remove $dir (no longer based on a product)" { Remove-DsrScoped $dir -Recurse } $dir
     }
 }
 
 function Ensure-Dir([string] $Path) {
-    if (-not (Test-DsrScoped $Path)) { Step "create $Path" { New-DsrScopedDir $Path } }
+    if (-not (Test-DsrScoped $Path)) { Step "create $Path" { New-DsrScopedDir $Path } $Path }
 }
 
 function Sync-Settings($Entry) {
@@ -248,7 +259,7 @@ function Sync-Settings($Entry) {
     $managedNow = if (Test-DsrScoped $managedFile) { (Read-DsrScoped $managedFile) } else { '' }
     if ($after -ne $before -or $managed -ne $managedNow) {
         $what = "update $file ($($deny.Count) deny rules, $($dirs.Count) additional dirs, $(if ($allow.Count) { "$($allow.Count) allow rules, " })guard hooks$(if ($ownStatusLine) { ', status line' })$(if ($lead) { ", main agent $lead" }))"
-        Step $what { Write-DsrScoped $file $after; Write-DsrScoped $managedFile $managed }
+        Step $what { Write-DsrScoped $file $after; Write-DsrScoped $managedFile $managed } $file
     }
 }
 
@@ -260,9 +271,9 @@ function Sync-HomeClaudeMd($Entry) {
     if (Test-DsrScoped $file) {
         $cur = (Read-DsrScoped $file)
         if ($cur -eq $want) { return }
-        if (-not $cur.StartsWith($script:DsrManagedMarker)) { Write-Host "  skip  $file was not written by dossier; move its content into the personal rules or a client CLAUDE.md, then delete it"; return }
+        if (-not $cur.StartsWith($script:DsrManagedMarker)) { Skip 'write' $file 'not written by dossier'; Write-Host "  skip  $file was not written by dossier; move its content into the personal rules or a client CLAUDE.md, then delete it"; return }
     }
-    Step "write $file from personal rules" { Write-DsrScoped $file $want }
+    Step "write $file from personal rules" { Write-DsrScoped $file $want } $file
 }
 
 function Sync-SharedSkills($Entry) {
@@ -272,12 +283,12 @@ function Sync-SharedSkills($Entry) {
     foreach ($name in $reg.SharedSkills) {
         $s = Join-Path $src $name; $d = Join-Path $dst $name
         if (-not (Test-DsrScoped $s)) { Write-Host "  warn  shared skill $s doesn't exist"; continue }
-        if (-not (Test-DsrScoped $d)) { Step "link $d -> $s" { New-DsrScopedDir $dst; New-DsrScopedJunction $d $s } }
+        if (-not (Test-DsrScoped $d)) { Step "link $d -> $s" { New-DsrScopedDir $dst; New-DsrScopedJunction $d $s } $d }
     }
     if (Test-DsrScoped $dst) {
         foreach ($i in @(Get-DsrScopedChildren $dst)) {
             if ($i.LinkType -and $i.Name -notin $reg.SharedSkills -and (Test-DsrUnder ([string]@($i.Target)[0]) $src)) {
-                Step "unlink $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Link }
+                Step "unlink $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Link } $i.FullName
             }
         }
     }
@@ -316,47 +327,64 @@ function Sync-HubClaudeMd {
     }
     $begin = '<!-- BEGIN GENERATED: Sync-Dossier -->'; $end = '<!-- END GENERATED -->'
     $i = $cur.IndexOf($begin); $j = $cur.IndexOf($end)
-    if ($i -lt 0 -or $j -lt $i) { Write-Host "  skip  $file has no generated-section markers"; return }
+    if ($i -lt 0 -or $j -lt $i) { Skip 'write' $file 'no generated-section markers'; Write-Host "  skip  $file has no generated-section markers"; return }
     $next = $cur.Substring(0, $i + $begin.Length) + "`n" + ($rows -join "`n") + "`n" + $cur.Substring($j)
-    if (-not (Test-DsrScoped $file) -or $next -ne $cur) { Step "write engagement table in $file" { Write-DsrScoped $file $next } }
+    if (-not (Test-DsrScoped $file) -or $next -ne $cur) { Step "write engagement table in $file" { Write-DsrScoped $file $next } $file }
 }
 
-Write-Host "Registry: $($reg.Path)$(if (-not $Apply) { '  (dry run; -Apply to make changes)' })$(if ($Scope -ine 'all') { "  scope: $Scope" })"
-foreach ($e in @($reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -cnotin @($scopeEntries | ForEach-Object Key) })) {
-    Write-Host "[$($e.Key)] managed in its own pane; not in scope '$Scope'"
-}
-foreach ($e in $scopeEntries) {
-    Write-Host "[$($e.Key)] home $($e.Home)"
-    $script:entryKey = $e.Key
-    $script:blocked = $e.Seat -eq 'enterprise' -and $script:inside
-    foreach ($r in $e.Roots) { Ensure-Dir $r }
-    Ensure-Dir $e.Home
-    if ((-not $Apply -or $script:blocked) -and -not (Test-DsrScoped $e.Home)) { Write-Host "  $(if ($script:blocked) { 'skip' } else { 'plan' })  (settings and CLAUDE.md for the new home)"; continue }
-    Sync-Settings $e
-    Sync-HomeClaudeMd $e
-    Sync-SharedSkills $e
-    Sync-Agents $e
-    if ($e.Kind -ne 'firm') {
-        $md = Join-Path $e.Roots[0] 'CLAUDE.md'
-        if (-not (Test-DsrScoped $md)) { $t = Expand-Template "$($e.Kind).CLAUDE.md" $e; Step "create $md from template" { Write-DsrScoped $md $t } }
+function Invoke-Plan {
+    $script:changes = 0; $script:blocked = $false; $script:skipped = @(); $script:skips = @(); $script:steps = @(); $script:status = @{}
+    Write-Host "Registry: $($reg.Path)$(if (-not $Apply) { '  (dry run; -Apply to make changes)' })$(if ($Scope -ine 'all') { "  scope: $Scope" })"
+    foreach ($e in @($reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -cnotin @($scopeEntries | ForEach-Object Key) })) {
+        Write-Host "[$($e.Key)] managed in its own pane; not in scope '$Scope'"
     }
-    if ($e.Kind -eq 'client') {
-        Sync-ClientProductsMd $e
-        Sync-ProductStatus $e
-        Sync-ProductSkill $e
-    }
-    if ($e.Kind -eq 'product') {
-        foreach ($c in @($reg.Entries | Where-Object { Test-DsrProductBlocked $_ $e })) {
-            Write-Host "  warn  '$($c.Key)' is based on '$($e.Key)', but it is an enterprise seat and the product doesn't set enterpriseRead; it gets no access"
+    foreach ($e in $scopeEntries) {
+        Write-Host "[$($e.Key)] home $($e.Home)"
+        $script:entryKey = $e.Key
+        $script:blocked = $e.Seat -eq 'enterprise' -and $script:inside
+        foreach ($r in $e.Roots) { Ensure-Dir $r }
+        Ensure-Dir $e.Home
+        if ((-not $Apply -or $script:blocked) -and -not (Test-DsrScoped $e.Home)) { Write-Host "  $(if ($script:blocked) { 'skip' } else { 'plan' })  (settings and CLAUDE.md for the new home)"; continue }
+        Sync-Settings $e
+        Sync-HomeClaudeMd $e
+        Sync-SharedSkills $e
+        Sync-Agents $e
+        if ($e.Kind -ne 'firm') {
+            $md = Join-Path $e.Roots[0] 'CLAUDE.md'
+            if (-not (Test-DsrScoped $md)) { $t = Expand-Template "$($e.Kind).CLAUDE.md" $e; Step "create $md from template" { Write-DsrScoped $md $t } $md }
+        }
+        if ($e.Kind -eq 'client') {
+            Sync-ClientProductsMd $e
+            Sync-ProductStatus $e
+            Sync-ProductSkill $e
+        }
+        if ($e.Kind -eq 'product') {
+            foreach ($c in @($reg.Entries | Where-Object { Test-DsrProductBlocked $_ $e })) {
+                Write-Host "  warn  '$($c.Key)' is based on '$($e.Key)', but it is an enterprise seat and the product doesn't set enterpriseRead; it gets no access"
+            }
         }
     }
+    $script:blocked = $false
+    $script:entryKey = 'hub'
+    if ($Scope -ieq 'all' -or $Scope -ieq 'firm') {
+        Write-Host '[hub]'
+        Sync-HubClaudeMd
+    } else {
+        Write-Host "[hub] engagement table not written under scope '$Scope'; run Sync-Dossier (all) or -Scope firm"
+    }
 }
-$script:blocked = $false
-if ($Scope -ieq 'all' -or $Scope -ieq 'firm') {
-    Write-Host '[hub]'
-    Sync-HubClaudeMd
-} else {
-    Write-Host "[hub] engagement table not written under scope '$Scope'; run Sync-Dossier (all) or -Scope firm"
+
+if ($PlanHash) {
+    $Apply = [switch]$false; $script:quiet = $true
+    Invoke-Plan
+    $Apply = [switch]$true; $script:quiet = $false
+    $now = Get-DsrPlanHash $script:steps
+    if ($now -ine $PlanHash) { Write-DsrErr "Refused: the plan changed since it was previewed (hash $now, expected $PlanHash). Nothing was written; preview again."; exit 1 }
+}
+Invoke-Plan
+if ($Json) {
+    $outOfScope = @($reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -cnotin @($scopeEntries | ForEach-Object Key) } | ForEach-Object Key)
+    [ordered]@{ scope = $Scope; planHash = (Get-DsrPlanHash $script:steps); steps = @($script:steps); outOfScope = $outOfScope; skipped = @($script:skips) } | ConvertTo-Json -Depth 5
 }
 
 if ($script:changes -eq 0 -and -not $script:skipped.Count) { Write-Host 'In sync.' }
