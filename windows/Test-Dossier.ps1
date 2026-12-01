@@ -1,6 +1,10 @@
 # Test-Dossier.ps1 - read-only doctor. Exit 0 when nothing is FAIL, 1 otherwise.
 #
-#   pwsh -File Test-Dossier.ps1
+#   pwsh -File Test-Dossier.ps1 [-Scope all|firm|<entry key>]
+#
+# -Scope limits what the run reads, as in Sync-Dossier: firm checks every entry that isn't an
+# enterprise seat and only looks at an enterprise entry's text (its registry paths, and the folders
+# above its root); an entry key checks that entry alone.
 #
 # FAIL  a home logged in to the wrong account; a home that links into another home; a CLAUDE.md
 #       above a client or product root (it would load into every session there); missing deny
@@ -13,6 +17,7 @@
 #       reads; registered repos not cloned yet; a based-on client with no product status; a fork
 #       that shares no commit with its product repo; leftover claude-multi-account-kit wiring.
 
+param([string] $Scope = 'all')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Dossier.Common.ps1"
 if (-not (Test-DsrPowerShell7)) { Write-DsrErr 'Test-Dossier needs PowerShell 7 (pwsh).'; exit 1 }
@@ -23,13 +28,18 @@ function Report([string] $Level, [string] $Text) {
     Write-Host ('{0,-5} {1}' -f $Level, $Text)
 }
 
-try { $reg = Read-DsrRegistry } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; exit 1 }
-Report 'ok' "registry $($reg.Path): $($reg.Entries.Count) entries"
+try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; exit 1 }
+Report 'ok' "registry $($reg.Path): $($reg.Entries.Count) entries$(if ($Scope -ine 'all') { ", scope $Scope" })"
 $homes = @($reg.Entries | ForEach-Object Home)
+$scopeKeys = @($scopeEntries | ForEach-Object Key)
+$outside = @($reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -cnotin $scopeKeys })
+foreach ($o in $outside) { Report 'ok' "[$($o.Key)] managed in its own pane; not in scope '$Scope'" }
+$wide = $Scope -ieq 'all' -or $Scope -ieq 'firm'
+$checked = @(@($scopeEntries) + @(if ($Scope -ieq 'firm') { $outside }))
 
-foreach ($e in $reg.Entries) {
+foreach ($e in $scopeEntries) {
     $tag = "[$($e.Key)]"
-    if (-not (Test-Path -LiteralPath $e.Home)) { Report 'FAIL' "$tag home $($e.Home) doesn't exist (Sync-Dossier -Apply)"; continue }
+    if (-not (Test-DsrScoped $e.Home)) { Report 'FAIL' "$tag home $($e.Home) doesn't exist (Sync-Dossier -Apply)"; continue }
 
     $id = Read-DsrIdentity $e.Home
     $match = Test-DsrIdentityMatches $e $id
@@ -38,16 +48,16 @@ foreach ($e in $reg.Entries) {
     elseif ($null -eq $match) { Report 'WARN' "$tag logged in as $($id.Email); no expectEmail/expectOrg, so a wrong login can't be detected" }
     else { Report 'ok' "$tag logged in as $($id.Email) ($($id.OrgName))" }
 
-    foreach ($i in @(Get-ChildItem -LiteralPath $e.Home -Force -ErrorAction SilentlyContinue)) {
+    foreach ($i in @(Get-DsrScopedChildren $e.Home -Quiet)) {
         if (-not $i.LinkType) { continue }
         $t = [string]@($i.Target)[0]
-        if ((Test-DsrSharesFirmAgents $e) -and $i.Name -eq 'agents' -and (Test-DsrSamePath $t (Get-DsrFirmAgentsDir))) { continue }
+        if ((Test-DsrSharesFirmAgents $e) -and $i.Name -eq 'agents' -and (Test-DsrScopedSamePath $t(Get-DsrFirmAgentsDir))) { continue }
         foreach ($h in $homes) { if ($h -ne $e.Home -and (Test-DsrUnder $t $h)) { Report 'FAIL' "$tag $($i.FullName) links into another home ($t)" } }
     }
 
     $settingsFile = Join-Path $e.Home 'settings.json'
     $s = $null
-    if (Test-Path -LiteralPath $settingsFile) { try { $s = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json -AsHashtable } catch { Report 'FAIL' "$tag $settingsFile doesn't parse" } }
+    if (Test-DsrScoped $settingsFile) { try { $s = (Read-DsrScoped $settingsFile) | ConvertFrom-Json -AsHashtable } catch { Report 'FAIL' "$tag $settingsFile doesn't parse" } }
     $deny = @(); if ($s -and $s.permissions -and $s.permissions.deny) { $deny = @($s.permissions.deny) }
     $missing = @(Get-DsrDenyRules $reg $e | Where-Object { $_ -notin $deny })
     if ($missing.Count) {
@@ -71,18 +81,18 @@ foreach ($e in $reg.Entries) {
     $agents = @(Get-DsrEntryAgents $reg $e)
     $stale = @()
     if ($reg.Agents -and (Test-DsrSharesFirmAgents $e)) {
-        $li = Get-Item -LiteralPath (Join-Path $e.Home 'agents') -Force -ErrorAction SilentlyContinue
-        if ($li -and $li.LinkType -and (Test-DsrSamePath ([string]@($li.Target)[0]) (Get-DsrFirmAgentsDir))) { Report 'ok' "$tag agents: shared with the firm home" }
+        $li = Get-DsrScopedItem (Join-Path $e.Home 'agents')
+        if ($li -and $li.LinkType -and (Test-DsrScopedSamePath ([string]@($li.Target)[0]) (Get-DsrFirmAgentsDir))) { Report 'ok' "$tag agents: shared with the firm home" }
         else { Report 'WARN' "$tag agents folder isn't linked to the firm home's (Sync-Dossier -Apply)" }
         $agents = @($agents | Where-Object Role -eq 'lead')
     }
     foreach ($a in @($agents | Where-Object { -not (Test-DsrSharesFirmAgents $e) })) {
-        if (-not (Test-Path -LiteralPath $a.Source)) { Report 'WARN' "$tag agent '$($a.Name)' ($($a.Role)) has no file at $($a.Source)"; continue }
-        $fm = Get-DsrAgentFrontmatter ([IO.File]::ReadAllText($a.Source))
+        if (-not (Test-DsrScoped $a.Source)) { Report 'WARN' "$tag agent '$($a.Name)' ($($a.Role)) has no file at $($a.Source)"; continue }
+        $fm = Get-DsrAgentFrontmatter ((Read-DsrScoped $a.Source))
         if ($fm['name'] -cne $a.Name) { Report 'WARN' "$tag $($a.Source) says name: '$($fm['name'])', not '$($a.Name)'"; continue }
         if ($a.Role -ne 'lead' -and $fm['memory'] -ne 'user') { Report 'WARN' "$tag agent '$($a.Name)' has no 'memory: user', so it keeps no memory in this home" }
         $dst = Join-Path $e.Home "agents\$($a.Name).md"
-        if (-not (Test-Path -LiteralPath $dst) -or [IO.File]::ReadAllText($dst) -ne (Get-DsrInstalledAgent $a)) { $stale += $a.Name }
+        if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne (Get-DsrInstalledAgent $a)) { $stale += $a.Name }
     }
     if ($stale.Count) { Report 'WARN' "$tag agents out of date: $($stale -join ', ') (Sync-Dossier -Apply)" }
     elseif ($agents.Count -and -not (Test-DsrSharesFirmAgents $e)) { Report 'ok' "$tag agents: $(($agents | ForEach-Object { "$($_.Name) ($($_.Role))" }) -join ', ')" }
@@ -98,13 +108,13 @@ foreach ($e in $reg.Entries) {
 
     # Memory and transcripts are filed under <home>\projects\<slug of the folder>.
     $proj = Join-Path $e.Home 'projects'
-    if (Test-Path -LiteralPath $proj) {
+    if (Test-DsrScoped $proj) {
         # Slugs lose the separators, so a folder belongs to the entry with the longest matching
         # slug: acme-labs' folders also start with acme's slug.
         $slugs = @(foreach ($o in $reg.Entries) { foreach ($r in @($o.Roots) + @($o.FormerRoots)) { [pscustomobject]@{ Key = $o.Key; Slug = (Get-DsrProjectSlug $r) } } }) |
             Sort-Object { $_.Slug.Length } -Descending
         $wrong = @{}
-        foreach ($d in @(Get-ChildItem -LiteralPath $proj -Directory -Force | ForEach-Object Name)) {
+        foreach ($d in @(Get-DsrScopedChildren $proj -Directory | ForEach-Object Name)) {
             $hit = $slugs | Where-Object { $d -ieq $_.Slug -or $d.StartsWith("$($_.Slug)-", [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
             if ($hit -and $hit.Key -ne $e.Key) { $wrong[$hit.Key] = 1 + [int]$wrong[$hit.Key] }
         }
@@ -112,10 +122,10 @@ foreach ($e in $reg.Entries) {
     }
 }
 
-foreach ($c in @($reg.Entries | Where-Object Kind -ne 'firm')) {
+foreach ($c in @($checked | Where-Object Kind -ne 'firm')) {
     $p = Split-Path $c.Roots[0] -Parent
     while ($p) {
-        if (Test-Path -LiteralPath (Join-Path $p 'CLAUDE.md')) { Report 'FAIL' "[$($c.Key)] $p\CLAUDE.md is above the $($c.Kind) root and loads into every session there" }
+        if (Test-DsrScoped (Join-Path $p 'CLAUDE.md')) { Report 'FAIL' "[$($c.Key)] $p\CLAUDE.md is above the $($c.Kind) root and loads into every session there" }
         $parent = Split-Path $p -Parent
         if (-not $parent -or $parent -eq $p) { break }
         $p = $parent
@@ -128,32 +138,33 @@ foreach ($p in (Get-DsrProducts $reg)) {
     }
 }
 
-foreach ($c in @($reg.Entries | Where-Object { $_.Kind -eq 'client' -and $_.BasedOn.Count })) {
+foreach ($c in @($checked | Where-Object { $_.Kind -eq 'client' -and $_.BasedOn.Count })) {
     foreach ($r in @($c.Repos | Where-Object From)) {
         $p = Find-DsrEntry $reg $r.From.Product
         if (-not (Test-DsrRepoClientReadable $p $r.From.Repo)) {
             Report 'FAIL' "[$($c.Key)] repo '$($r.Dir)' is a fork of '$($p.Key)/$($r.From.Repo)', but clientRead doesn't cover all of that repo; a fork carries its whole history to the client"
         }
     }
+    if ($c.Key -cnotin $scopeKeys) { continue }
     $file = Get-DsrStatusFile $c
-    if (-not (Test-Path -LiteralPath $file)) { Report 'WARN' "[$($c.Key)] no product status yet; run Sync-Dossier -Apply$(if ($c.Seat -eq 'enterprise') { ' from your own terminal' })"; continue }
-    try { $st = [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { Report 'WARN' "[$($c.Key)] $file doesn't parse; run Sync-Dossier -Apply"; continue }
+    if (-not (Test-DsrScoped $file)) { Report 'WARN' "[$($c.Key)] no product status yet; run Sync-Dossier -Apply$(if ($c.Seat -eq 'enterprise') { ' from your own terminal' })"; continue }
+    try { $st = (Read-DsrScoped $file) | ConvertFrom-Json } catch { Report 'WARN' "[$($c.Key)] $file doesn't parse; run Sync-Dossier -Apply"; continue }
     foreach ($f in @($st.products | ForEach-Object { @($_.forks) } | Where-Object { $_ -and $_.state -eq 'no-shared-commit' })) {
         Report 'WARN' "[$($c.Key)] repo '$($f.dir)' is registered as a fork of '$($f.productRepo)', but shares no commit with it (a squashed import, or the wrong repo)"
     }
 }
 
-foreach ($o in @($reg.Entries | Where-Object Kind -ne 'firm')) {
-    $missing = @($o.Repos | Where-Object { -not (Test-Path -LiteralPath (Join-Path (Join-Path $o.Roots[0] $_.Dir) '.git')) } | ForEach-Object Dir)
+foreach ($o in @($scopeEntries | Where-Object Kind -ne 'firm')) {
+    $missing = @($o.Repos | Where-Object { -not (Test-DsrScoped (Join-Path (Join-Path $o.Roots[0] $_.Dir) '.git')) } | ForEach-Object Dir)
     if ($missing.Count) { Report 'WARN' "[$($o.Key)] repos not cloned yet: $($missing -join ', ') (Import-Dossier -Key $($o.Key) -Apply)" }
 }
 
-if (Test-Path -LiteralPath $reg.WorkspaceRoot) {
+if ($wide -and (Test-DsrScoped $reg.WorkspaceRoot)) {
     $roots = @($reg.Entries | ForEach-Object { $_.Roots })
     $loose = @()
     $scan = [Collections.Generic.Queue[string]]::new(); $scan.Enqueue($reg.WorkspaceRoot)
     while ($scan.Count) {
-        foreach ($i in @(Get-ChildItem -LiteralPath $scan.Dequeue() -Force -ErrorAction SilentlyContinue)) {
+        foreach ($i in @(Get-DsrScopedChildren $scan.Dequeue() -Quiet)) {
             $x = $i.FullName
             if (@($roots | Where-Object { Test-DsrUnder $x $_ }).Count) { continue }
             if ($i.PSIsContainer -and -not $i.LinkType -and @($roots | Where-Object { Test-DsrUnder $_ $x }).Count) { $scan.Enqueue($x); continue }
@@ -164,7 +175,7 @@ if (Test-Path -LiteralPath $reg.WorkspaceRoot) {
 }
 
 $kit = Join-Path (Get-DsrUserHome) '.claude-accounts.json'
-if (Test-Path -LiteralPath $kit) { Report 'WARN' "$kit (claude-multi-account-kit) still exists; its cc copies ~/.claude settings and CLAUDE.md into other homes. Retire it." }
+if ($wide -and (Test-DsrScoped $kit)) { Report 'WARN' "$kit (claude-multi-account-kit) still exists; its cc copies ~/.claude settings and CLAUDE.md into other homes. Retire it." }
 
 if ($script:fails) { Write-Host "$($script:fails) FAIL"; exit 1 }
 Write-Host 'No FAIL.'

@@ -11,9 +11,10 @@ function Check([string] $Name, [bool] $Ok, [string] $Detail = '') {
     if ($Ok) { $script:pass++ } else { $script:fail++; Write-Host "FAIL $Name $Detail" -ForegroundColor Red }
 }
 
-$saveVars = 'USERPROFILE', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CHILD_SESSION', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'CLAUDE_BIN', 'PATH'
+$saveVars = 'USERPROFILE', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CHILD_SESSION', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH'
 $saved = @{}; foreach ($v in $saveVars) { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
 foreach ($v in 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL') { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
+$env:DOSSIER_NO_ANCESTOR_WALK = '1'   # the kit may itself run under a Claude session
 $tmp = Join-Path ($ScratchRoot ? $ScratchRoot : [IO.Path]::GetTempPath()) ("dossier-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 $tmp = (Get-Item -LiteralPath $tmp).FullName
@@ -1469,6 +1470,196 @@ try {
     Write-Registry @($acmeB, $widget, $betaOne, $gamma) -Products @($prod, $core)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     Check 'removing the agents section removes the links' (-not (Test-Path "$wHome\agents") -and (Test-Path "$fHome\agents\mine.md"))
+
+    # --- scope: -Scope on Sync, Test and Import, the scope guard, text paths for enterprise entries
+    $core = [ordered]@{ key = 'coreprod'; name = 'Core'; root = '~/workspace/products/coreprod'; clientRead = @('docs') }
+    New-Item -ItemType Directory -Path "$ws\products\coreprod\docs", "$ws\products\coreprod\secret" -Force | Out-Null
+    $wsRepo = [ordered]@{ key = 'widgetco'; name = 'WidgetCo'; root = '~/workspace/clients/widgetco'; seat = 'none'; expectEmail = 'me@firm.test'; repos = @(@{ remote = 'git@example.test:o/r.git' }) }
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`n")
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'scope: baseline sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $aHome = "$tmp\.claude-homes\acme"; $aRoot = "$ws\clients\acme"
+
+    # Test-DsrInsideClaude: CLAUDE_CONFIG_DIR alone, and a Claude ancestor
+    Check 'inside claude: nothing set' (-not (Test-DsrInsideClaude))
+    $env:CLAUDE_CONFIG_DIR = $aHome
+    Check 'inside claude: CLAUDE_CONFIG_DIR alone counts' (Test-DsrInsideClaude)
+    Remove-Item Env:\CLAUDE_CONFIG_DIR
+    $env:CLAUDECODE = '1'
+    Check 'inside claude: CLAUDECODE still counts' (Test-DsrInsideClaude)
+    Remove-Item Env:\CLAUDECODE
+    $probe = "$tmp\inside-probe.ps1"
+    [IO.File]::WriteAllText($probe, ". '$win\Dossier.Common.ps1'; [Console]::Out.Write((Test-DsrInsideClaude))")
+    $fakes = @{ 'claude.exe' = "$tmp\fake1\claude.exe"; 'claude-code package' = "$tmp\fake2\node_modules\@anthropic-ai\claude-code\host.exe"; 'agent sdk package' = "$tmp\fake3\node_modules\@anthropic-ai\claude-agent-sdk-win32\host.exe"; 'other image' = "$tmp\fake4\mytool.exe" }
+    $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+    Remove-Item Env:\DOSSIER_NO_ANCESTOR_WALK
+    $underClaude = Test-DsrClaudeAncestor
+    foreach ($k in $fakes.Keys) {
+        New-Item -ItemType Directory -Path (Split-Path $fakes[$k] -Parent) -Force | Out-Null
+        Copy-Item $cmdExe $fakes[$k]
+        $r = RunExe $fakes[$k] @('/c', 'pwsh', '-NoProfile', '-File', $probe) $tmp
+        if ($k -eq 'other image') { if (-not $underClaude) { Check 'inside claude: an unrelated parent image is not Claude' ($r.Out -eq 'False') $r.Out } }
+        else { Check "inside claude: ancestor $k" ($r.Out -eq 'True') "$($r.Out) $($r.Err)" }
+    }
+    $env:DOSSIER_NO_ANCESTOR_WALK = '1'
+    $r = RunExe $fakes['claude.exe'] @('/c', 'pwsh', '-NoProfile', '-File', $probe) $tmp
+    Check 'inside claude: DOSSIER_NO_ANCESTOR_WALK skips the walk' ($r.Out -eq 'False') $r.Out
+
+    # Read-DsrRegistry resolves an enterprise entry's paths as text outside its scope
+    $realHome = "$tmp\ent-home-real"; $linkHome = "$tmp\ent-home-link"
+    New-Item -ItemType Directory -Path $realHome | Out-Null
+    New-Item -ItemType Junction -Path $linkHome -Target $realHome | Out-Null
+    $wLinkHome = "$tmp\w-home-link"; $wRealHome = "$tmp\w-home-real"
+    New-Item -ItemType Directory -Path $wRealHome | Out-Null
+    New-Item -ItemType Junction -Path $wLinkHome -Target $wRealHome | Out-Null
+    Write-Registry @((With $acme @{ home = $linkHome }), (With $wsRepo @{ home = $wLinkHome })) -Products @($core)
+    $x = Read-DsrRegistry -Scope firm
+    Check 'registry scope firm: enterprise home is text, not probed' ((Find-DsrEntry $x 'acme').Home -eq $linkHome) (Find-DsrEntry $x 'acme').Home
+    Check 'registry scope firm: a no-seat home still resolves to its real path' ((Find-DsrEntry $x 'widgetco').Home -eq $wRealHome) (Find-DsrEntry $x 'widgetco').Home
+    $x = Read-DsrRegistry -Scope widgetco
+    Check 'registry scope of another entry: enterprise home is text' ((Find-DsrEntry $x 'acme').Home -eq $linkHome)
+    $x = Read-DsrRegistry -Scope acme
+    Check 'registry scope of the enterprise entry: real path' ((Find-DsrEntry $x 'acme').Home -eq $realHome) (Find-DsrEntry $x 'acme').Home
+    $x = Read-DsrRegistry
+    Check 'registry default scope: real paths as before' ((Find-DsrEntry $x 'acme').Home -eq $realHome -and $x.Scope -eq 'all')
+    Check 'registry scope all: real path' ((Find-DsrEntry (Read-DsrRegistry -Scope all) 'acme').Home -eq $realHome)
+    [IO.Directory]::Delete($linkHome); [IO.Directory]::Delete($wLinkHome)
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    # the guard itself
+    $x = Read-DsrRegistry -Scope firm
+    Set-DsrScope $x 'firm'
+    $threw = { param($Path) try { Test-DsrScoped $Path | Out-Null; return $false } catch { return $true } }
+    Check 'guard firm: enterprise home refused' (& $threw $aHome)
+    Check 'guard firm: file under an enterprise home refused' (& $threw "$aHome\settings.json")
+    Check 'guard firm: enterprise root and below refused' ((& $threw $aRoot) -and (& $threw "$aRoot\repo\.git"))
+    Check 'guard firm: enterprise former root refused' (& $threw "$ws\acme-old")
+    Check 'guard firm: listing and reading refused too' ((& { try { Get-DsrScopedChildren $aHome | Out-Null; $false } catch { $true } }) -and (& { try { Read-DsrScoped "$aHome\.claude.json" | Out-Null; $false } catch { $true } }) -and (& { try { Read-DsrIdentity $aHome | Out-Null; $false } catch { $true } }))
+    Check 'guard firm: writing refused' ((& { try { Write-DsrScoped "$aHome\x.txt" 'x'; $false } catch { $true } }) -and -not (Test-Path "$aHome\x.txt"))
+    Check 'guard firm: a sibling with the enterprise name as a prefix is allowed' (-not (& $threw "$ws\clients\acme-labs"))
+    Check 'guard firm: the folder above an enterprise root is allowed' (-not (& $threw "$ws\clients"))
+    Check 'guard firm: other entries allowed' ((-not (& $threw "$tmp\.claude-homes\widgetco")) -and (-not (& $threw "$ws\clients\widgetco")) -and (-not (& $threw $tmp)))
+    Check 'guard firm: device path form cannot slip past' (& $threw "\\?\$aHome")
+    Set-DsrScope $x 'widgetco'
+    Check 'guard on a no-seat key still closes enterprise paths' ((& $threw $aRoot) -and -not (& $threw "$ws\clients\widgetco"))
+    Set-DsrScope $x 'all'
+    Check 'guard all: nothing closed' (-not (& $threw $aRoot))
+    $x = Read-DsrRegistry -Scope acme
+    Set-DsrScope $x 'acme'
+    Check 'guard enterprise: own home and root open' ((-not (& $threw $aHome)) -and (-not (& $threw "$aRoot\repo")))
+    Check 'guard enterprise: another client refused' ((& $threw "$tmp\.claude-homes\widgetco") -and (& $threw "$ws\clients\widgetco\x"))
+    Check 'guard enterprise: firm home and hub refused' ((& $threw "$tmp\.claude\settings.json") -and (& $threw "$ws\hub"))
+    Check 'guard enterprise: firm skills and product roots stay open' ((-not (& $threw "$tmp\.claude\skills\x")) -and (-not (& $threw "$ws\products\coreprod\docs")))
+    Check 'guard enterprise: a product home is refused' (& $threw "$tmp\.claude-homes\coreprod")
+    $script:DsrScope = $null
+    Check 'guard off: nothing refused' (-not (& $threw $aHome))
+
+    # -Scope firm finishes with the enterprise home and root unreadable
+    $before = Snap @($aHome, $aRoot)
+    $me = "$env:USERDOMAIN\$env:USERNAME"
+    $denied = @()
+    try {
+        foreach ($d in @($aHome, $aRoot)) { & icacls $d /deny "${me}:(OI)(CI)(RX)" | Out-Null; $denied += $d }
+        $probeDenied = $false; try { Get-ChildItem -LiteralPath $aHome -Force -ErrorAction Stop | Out-Null } catch { $probeDenied = $true }
+        Check 'scope: the ACL deny really blocks reads of the enterprise home' $probeDenied
+        $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm')
+        Check 'scope firm: dry-run sync finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -match '\[acme\] managed in its own pane' -and $r.Out -notmatch '\[acme\] home' -and $r.Out -match '\[hub\]') "$($r.Out) $($r.Err)"
+        $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply')
+        Check 'scope firm: apply finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -match 'In sync\.|done ' -and $r.Err -eq '') "$($r.Out) $($r.Err)"
+        $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+        Check 'scope firm: doctor finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -match '\[acme\] managed in its own pane' -and $r.Out -notmatch '\[acme\] logged in|\[acme\] not logged in' -and $r.Out -match 'No FAIL') "$($r.Out) $($r.Err)"
+        $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'firm')
+        Check 'scope firm: import finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -notmatch '\[acme\] home' -and $r.Out -match 'managed in its own pane') "$($r.Out) $($r.Err)"
+    } finally {
+        foreach ($d in $denied) { & icacls $d /remove:d $me | Out-Null }
+    }
+    Check 'scope firm: the enterprise home and root are exactly as they were' ((Snap @($aHome, $aRoot)) -eq $before)
+
+    # firm scope inside a session: enterprise steps are not in play, so nothing is skipped and Sync exits 0
+    $env:CLAUDECODE = '1'
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nScoped.`n")
+    $before = Snap @($aHome, $aRoot)
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply')
+    Check 'scope firm in a session exits 0 and updates the other homes' ($r.Code -eq 0 -and $r.Out -notmatch 'skip' -and (Get-Content -Raw "$tmp\.claude-homes\widgetco\CLAUDE.md") -match 'Scoped\.') "$($r.Out) $($r.Err)"
+    Check 'scope firm in a session leaves acme untouched' ((Snap @($aHome, $aRoot)) -eq $before)
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'scope acme in a session skips its steps and exits 2' ($r.Code -eq 2 -and $r.Out -match 'skip' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'scope all in a session still skips enterprise and exits 2' ($r.Code -eq 2 -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    Remove-Item Env:\CLAUDECODE
+    $env:CLAUDE_CONFIG_DIR = "$tmp\.claude-homes\widgetco"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync under CLAUDE_CONFIG_DIR alone skips enterprise and exits 2' ($r.Code -eq 2 -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    Remove-Item Env:\CLAUDE_CONFIG_DIR
+    $env:CLAUDECODE = '1'
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'firm')
+    Check 'import firm scope in a session exits 0 without skips' ($r.Code -eq 0 -and $r.Out -notmatch 'skip\s+write') "$($r.Out) $($r.Err)"
+    Remove-Item Env:\CLAUDECODE
+
+    # -Scope <key>: that entry and nothing else
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme')
+    Check 'scope acme from a terminal: only acme, no hub table' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Out -notmatch '\[widgetco\]|\[firm\]|\[hub\]') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco')
+    Check 'scope of a no-seat key: that entry and the hub table, acme left alone' ($r.Code -eq 0 -and $r.Out -match '\[widgetco\] home' -and $r.Out -match '\[hub\]' -and $r.Out -notmatch '\[acme\] home|\[firm\] home') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'nope')
+    Check 'sync rejects an unknown scope' ($r.Code -eq 1 -and $r.Err -match "unknown scope 'nope'") $r.Err
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'nope')
+    Check 'doctor rejects an unknown scope' ($r.Code -eq 1 -and $r.Out -match "unknown scope 'nope'") $r.Out
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'doctor scope acme: only acme' ($r.Out -match '\[acme\]' -and $r.Out -notmatch '\[widgetco\]|\[firm\]') $r.Out
+    $r = Run 'Test-Dossier.ps1'
+    Check 'doctor default scope still checks every entry' ($r.Code -eq 0 -and $r.Out -match '\[acme\]' -and $r.Out -match '\[widgetco\]' -and $r.Out -match '\[firm\]') $r.Out
+
+    # import: its own scope's Sync, the key must be inside it
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'firm')
+    Check 'import refuses an enterprise key outside enterprise scope' ($r.Code -eq 1 -and $r.Err -match 'not in scope') "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'acme')
+    Check 'import refuses a key outside the scope given' ($r.Code -eq 1 -and $r.Err -match 'not in scope') "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco')
+    Check 'import under its own key syncs only that entry' ($r.Code -eq 0 -and $r.Out -match '\[widgetco\] home' -and $r.Out -notmatch '\[acme\] home|\[firm\] home' -and $r.Out -match 'plan\s+clone') "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco')
+    Check 'import with no scope still syncs the whole registry' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Out -match '\[firm\] home') "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme')
+    Check 'import of an enterprise key in its own scope reaches the repo step' ($r.Code -eq 1 -and $r.Err -match 'no repos' -and $r.Out -notmatch '\[widgetco\] home') "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    # the repo can sit under the hub, as it does on the real machine; enterprise scope must still read its own templates
+    $hubAbove = "$tmp\hubabove"; $repoCopy = "$hubAbove\dossier"
+    New-Item -ItemType Directory -Path $repoCopy -Force | Out-Null
+    foreach ($d in 'windows', 'templates', 'skills', 'roles') { Copy-Item -LiteralPath (Join-Path (Split-Path $win -Parent) $d) -Destination "$repoCopy\$d" -Recurse }
+    [IO.File]::WriteAllText($env:DOSSIER_CONFIG, ([IO.File]::ReadAllText($env:DOSSIER_CONFIG).Replace('~/workspace/hub', '~/hubabove')))
+    $r = RunExe 'pwsh' @('-NoProfile', '-File', "$repoCopy\windows\Sync-Dossier.ps1", '-Scope', 'acme') $tmp
+    Check 'scope acme with the hub above the repo reads its own templates' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Err -eq '') "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $wsRepo) -Products @($core)
+
+    # a link target outside the scope is not probed
+    $wLink = "$tmp\.claude-homes\widgetco\agents"
+    New-Item -ItemType Junction -Path $wLink -Target $aHome | Out-Null
+    $before = Snap @($aHome, $aRoot)
+    $calls = [Collections.Generic.List[string]]::new()
+    $realResolve = ${function:Resolve-DsrRealPath}
+    function Resolve-DsrRealPath([string] $Path) { $calls.Add($Path); & $realResolve $Path }
+    $x = Read-DsrRegistry -Scope firm; Set-DsrScope $x 'firm'
+    Check 'scope firm: a link target into an enterprise home is not our link' (-not (Test-DsrScopedSamePath $aHome "$tmp\.claude\agents"))
+    Check 'scope firm: that target was never resolved' (@($calls | Where-Object { Test-DsrUnder $_ $aHome }).Count -eq 0) ($calls -join ',')
+    Check 'scope firm: a firm target still compares' (Test-DsrScopedSamePath "$tmp\.claude" "$tmp\.claude")
+    $script:DsrScope = $null
+    Remove-Item Function:\Resolve-DsrRealPath
+    . (Join-Path $win 'Dossier.Common.ps1')
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm')
+    Check 'scope firm: sync leaves an agents junction into the enterprise home alone' ($r.Code -eq 0 -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'scope firm: doctor reports the junction as a link into another home' ($r.Out -match 'links into another home' -and (Snap @($aHome, $aRoot)) -eq $before) $r.Out
+    [IO.Directory]::Delete($wLink)
+
+    # no raw filesystem call outside the scoped helpers
+    $raw = '\b(Test-Path|Get-ChildItem|Get-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Set-Content|Add-Content|Out-File)\b|\[IO\.(File|Directory)\]'
+    foreach ($n in 'Sync-Dossier.ps1', 'Test-Dossier.ps1', 'Import-Dossier.ps1') {
+        $hits = @(Get-Content (Join-Path $win $n) | Where-Object { $_ -notmatch '^\s*#' -and $_ -match $raw })
+        Check "no raw filesystem call in $n" ($hits.Count -eq 0) ($hits -join ' || ')
+    }
 } finally {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }

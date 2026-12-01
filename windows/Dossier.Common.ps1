@@ -12,9 +12,37 @@ $script:DsrRoles = @('lead', 'builder', 'reviewer', 'researcher', 'writer', 'des
 # user's own configuration and must reach the child untouched.
 $script:DsrSessionVars = '^(CLAUDECODE|CLAUDE_CONFIG_DIR|CLAUDE_PID|CLAUDE_CODE_(CHILD_SESSION|ENTRYPOINT|SESSION_ID|SESSION_ATTENDED|SSE_PORT|MESSAGING_SOCKET|MESSAGING_TOKEN|OAUTH_TOKEN))$'
 
-# CLAUDECODE is set in every process a Claude Code session starts. A process that clears it, or
-# one started outside the session (Explorer, Task Scheduler) on the session's behalf, isn't seen.
-function Test-DsrInsideClaude { return [bool]$env:CLAUDECODE }
+# Inside a Claude Code session: CLAUDECODE or CLAUDE_CONFIG_DIR is set, or a process up the
+# parent chain is Claude Code. A process started outside the session (Explorer, Task Scheduler)
+# on its behalf, with both cleared, isn't seen.
+# DOSSIER_NO_ANCESTOR_WALK skips the parent walk; the test kit sets it, because the kit itself
+# may run under a Claude session.
+function Test-DsrClaudeImage($Proc) {
+    if ([string]$Proc.Name -ieq 'claude.exe') { return $true }
+    return ("$($Proc.ExecutablePath) $($Proc.CommandLine)" -match '\\@anthropic-ai\\(claude-code\\|claude-agent-sdk-)')
+}
+
+function Test-DsrClaudeAncestor {
+    if ($env:DOSSIER_NO_ANCESTOR_WALK) { return $false }
+    $procs = @{}
+    try { foreach ($p in @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, CreationDate -ErrorAction Stop)) { $procs[[int]$p.ProcessId] = $p } }
+    catch { return $false }
+    $cur = $procs[[int]$PID]; $seen = @{}
+    while ($cur -and -not $seen[[int]$cur.ProcessId]) {
+        $seen[[int]$cur.ProcessId] = $true
+        $parent = $procs[[int]$cur.ParentProcessId]
+        # A parent created after its child is a reused pid, not the real parent.
+        if (-not $parent -or $parent.CreationDate -gt $cur.CreationDate) { return $false }
+        if (Test-DsrClaudeImage $parent) { return $true }
+        $cur = $parent
+    }
+    return $false
+}
+
+function Test-DsrInsideClaude {
+    if ($env:CLAUDECODE -or $env:CLAUDE_CONFIG_DIR) { return $true }
+    return (Test-DsrClaudeAncestor)
+}
 
 function Test-DsrPowerShell7 { return ($PSVersionTable.PSVersion.Major -ge 7) }
 
@@ -135,15 +163,15 @@ function Get-DsrRegistryPath {
     return (Join-Path (Get-DsrUserHome) '.dossier.json')
 }
 
-function Resolve-DsrRegistryPath([string] $Value, [string] $What) {
+function Resolve-DsrRegistryPath([string] $Value, [string] $What, [switch] $Text) {
     # Registry paths must be ~/... or an absolute local drive path, so ownership never depends
-    # on the folder a tool happens to run in.
+    # on the folder a tool happens to run in. -Text resolves without touching the disk.
     if ([string]::IsNullOrWhiteSpace($Value)) { throw "$What is empty" }
     $v = $Value.Trim()
     if (-not ($v -eq '~' -or $v.StartsWith('~/') -or $v.StartsWith('~\') -or $v -match '^[A-Za-z]:[\\/]')) {
         throw "$What must start with ~/ or a drive letter, not '$Value'"
     }
-    $p = Resolve-DsrRealPath $v
+    $p = if ($Text) { Resolve-DsrPath (ConvertFrom-DsrDevicePath $v) } else { Resolve-DsrRealPath $v }
     if ($p -notmatch '^[A-Za-z]:\\') { throw "$What resolves to $p, which is not on a local drive" }
     return $p
 }
@@ -164,9 +192,11 @@ function Read-DsrRepos($Raw, [string] $What) {
     })
 }
 
-function Read-DsrRegistry {
+function Read-DsrRegistry([string] $Scope = 'all') {
     # Returns the registry with paths resolved and one Entries list: the firm first, then
     # products, then clients. Throws a readable message on any problem.
+    # An enterprise entry's paths resolve as text, never probing the disk, unless Scope is 'all'
+    # or that entry's own key. Callers that need real paths (cc, the guard, the profile) pass nothing.
     $path = Get-DsrRegistryPath
     if (-not (Test-Path -LiteralPath $path)) { throw "no registry at $path (copy dossier.example.json there, or set DOSSIER_CONFIG)" }
     try { $raw = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
@@ -291,15 +321,16 @@ function Read-DsrRegistry {
         foreach ($b in $basedOn) { if (-not @($entries | Where-Object { $_.Kind -eq 'product' -and $_.Key -ceq $b }).Count) { throw "client '$key' basedOn '$b', which is not a product in the registry" } }
         if ($c.seat -notin @('enterprise', 'none')) { throw "client '$key' seat must be 'enterprise' or 'none', not '$($c.seat)'" }
         if (-not $c.root) { throw "client '$key' has no root" }
-        $homePath = Resolve-DsrRegistryPath ([string]($c.home ?? "~/.claude-homes/$key")) "client '$key' home"
+        $asText = ($c.seat -eq 'enterprise' -and $Scope -ine 'all' -and $Scope -ine $key)
+        $homePath = Resolve-DsrRegistryPath ([string]($c.home ?? "~/.claude-homes/$key")) "client '$key' home" -Text:$asText
         if (Test-DsrUnder $homePath (Get-DsrDefaultHome)) { throw "client '$key' home cannot be ~/.claude or inside it; that is the firm home" }
         if ($c.seat -eq 'enterprise' -and -not ($c.expectEmail -or $c.expectOrg)) {
             throw "client '$key' has an enterprise seat but no expectEmail or expectOrg, so a wrong login could not be detected"
         }
         $entries.Add([pscustomobject]@{
             Key = $key; Name = [string]($c.name ?? $key); Kind = 'client'; Seat = [string]$c.seat
-            Home = $homePath; Roots = @(Resolve-DsrRegistryPath ([string]$c.root) "client '$key' root")
-            FormerRoots = @(@($c.formerRoots) | Where-Object { $_ } | ForEach-Object { Resolve-DsrRegistryPath ([string]$_) "client '$key' formerRoots" })
+            Home = $homePath; Roots = @(Resolve-DsrRegistryPath ([string]$c.root) "client '$key' root" -Text:$asText)
+            FormerRoots = @(@($c.formerRoots) | Where-Object { $_ } | ForEach-Object { Resolve-DsrRegistryPath ([string]$_) "client '$key' formerRoots" -Text:$asText })
             HubRoot = $null
             ExpectEmail = [string]$c.expectEmail; ExpectOrg = [string]$c.expectOrg
             Contacts = @(@($c.contacts) | Where-Object { $_ }); Status = [string]($c.status ?? 'active')
@@ -341,6 +372,7 @@ function Read-DsrRegistry {
 
     return [pscustomobject]@{
         Path          = $path
+        Scope         = $Scope
         WorkspaceRoot = $workspace
         PersonalRules = if ($raw.personalRules) { Resolve-DsrRegistryPath ([string]$raw.personalRules) 'personalRules' } else { $null }
         SharedSkills  = @(@($raw.sharedSkills) | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -433,8 +465,8 @@ function Get-DsrForkStatus([string] $ClientRepo, [string] $ProductRepo) {
     # The base is the newest product commit in the client repo's history (not merely its object
     # store, which a fetch fills without merging).
     $o = [ordered]@{ state = ''; base = $null; behind = 0; changed = @() }
-    if (-not (Test-Path -LiteralPath (Join-Path $ClientRepo '.git'))) { $o.state = 'not-cloned'; return $o }
-    if (-not (Test-Path -LiteralPath (Join-Path $ProductRepo '.git'))) { $o.state = 'product-not-cloned'; return $o }
+    if (-not (Test-DsrScoped (Join-Path $ClientRepo '.git'))) { $o.state = 'not-cloned'; return $o }
+    if (-not (Test-DsrScoped (Join-Path $ProductRepo '.git'))) { $o.state = 'product-not-cloned'; return $o }
     $mine = [Collections.Generic.HashSet[string]]::new([string[]]@(git -C $ClientRepo rev-list HEAD 2>$null))
     foreach ($sha in @(git -C $ProductRepo rev-list HEAD 2>$null)) { if ($mine.Contains($sha)) { $o.base = $sha; break } }
     if (-not $o.base) { $o.state = 'no-shared-commit'; return $o }
@@ -455,7 +487,7 @@ function Get-DsrProductStatus($Reg, $Client) {
             $x.repos = @(foreach ($r in $p.Repos) {
                 if (-not (Test-DsrRepoClientReadable $p $r.Dir)) { continue }
                 $rp = Join-Path $p.Roots[0] $r.Dir
-                [ordered]@{ dir = $r.Dir; path = $rp; head = $(if (Test-Path -LiteralPath (Join-Path $rp '.git')) { [string](git -C $rp rev-parse HEAD 2>$null) } else { $null }) }
+                [ordered]@{ dir = $r.Dir; path = $rp; head = $(if (Test-DsrScoped (Join-Path $rp '.git')) { [string](git -C $rp rev-parse HEAD 2>$null) } else { $null }) }
             })
             $x.forks = @(foreach ($cr in @($Client.Repos | Where-Object { $_.From -and $_.From.Product -ceq $p.Key })) {
                 $f = [ordered]@{ dir = $cr.Dir; productRepo = $cr.From.Repo }
@@ -476,11 +508,11 @@ function Get-DsrProductReadDenies($Product) {
     # next Sync; the doctor catches that as missing deny rules.
     $root = $Product.Roots[0]
     $allowed = @(Get-DsrClientReadPaths $Product)
-    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return @(@{ Path = $root; IsFile = $false; EditOnly = $false }) }
+    if (-not (Test-DsrScoped $root Container)) { return @(@{ Path = $root; IsFile = $false; EditOnly = $false }) }
     $out = New-Object System.Collections.Generic.List[object]
     $queue = [Collections.Generic.Queue[string]]::new(); $queue.Enqueue($root)
     while ($queue.Count) {
-        foreach ($i in @(Get-ChildItem -LiteralPath $queue.Dequeue() -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        foreach ($i in @(Get-DsrScopedChildren $queue.Dequeue() -Quiet | Sort-Object Name)) {
             $p = $i.FullName
             if (@($allowed | Where-Object { Test-DsrUnder $p $_ }).Count) { continue }
             if ($i.PSIsContainer -and -not $i.LinkType -and @($allowed | Where-Object { Test-DsrUnder $_ $p }).Count) { $queue.Enqueue($p); continue }
@@ -489,12 +521,12 @@ function Get-DsrProductReadDenies($Product) {
     }
     foreach ($r in $Product.Repos) {
         $d = Join-Path $root $r.Dir
-        if (-not (Test-Path -LiteralPath $d) -and -not @($allowed | Where-Object { (Test-DsrUnder $_ $d) -or (Test-DsrUnder $d $_) }).Count) { $out.Add(@{ Path = $d; IsFile = $false; EditOnly = $false }) }
+        if (-not (Test-DsrScoped $d) -and -not @($allowed | Where-Object { (Test-DsrUnder $_ $d) -or (Test-DsrUnder $d $_) }).Count) { $out.Add(@{ Path = $d; IsFile = $false; EditOnly = $false }) }
     }
     foreach ($a in $allowed) {
-        if (Test-Path -LiteralPath $a) { continue }
+        if (Test-DsrScoped $a) { continue }
         $c = $a
-        while (-not (Test-Path -LiteralPath (Split-Path $c -Parent))) { $c = Split-Path $c -Parent }
+        while (-not (Test-DsrScoped (Split-Path $c -Parent))) { $c = Split-Path $c -Parent }
         if (-not @($out | Where-Object { Test-DsrUnder $c $_.Path }).Count) { $out.Add(@{ Path = $c; IsFile = $false; EditOnly = $false }) }
     }
     return $out.ToArray()
@@ -519,6 +551,87 @@ function Find-DsrOwner($Reg, [string] $Cwd) {
     return @{ Entry = $null; State = 'outside'; Path = $real }
 }
 
+# --- scope: which entries a Sync, Test or Import run may touch. 'all' is every entry, 'firm' every
+# entry that isn't an enterprise seat, and an entry key is that entry alone. Set-DsrScope arms a
+# guard; the *Scoped helpers below check each path against it before touching the disk. With no
+# scope set they behave as the plain cmdlets, so cc, the guard hooks and the profile are unaffected.
+$script:DsrScope = $null
+
+function Get-DsrScopeEntries($Reg, [string] $Scope) {
+    if ($Scope -ieq 'all') { return @($Reg.Entries) }
+    if ($Scope -ieq 'firm') { return @($Reg.Entries | Where-Object { $_.Seat -ne 'enterprise' }) }
+    $e = Find-DsrEntry $Reg $Scope
+    if (-not $e) { throw "unknown scope '$Scope'; use firm, all or an entry key ($(($Reg.Entries | ForEach-Object Key) -join ', '))" }
+    return @($e)
+}
+
+function Set-DsrScope($Reg, [string] $Scope) {
+    $own = @(Get-DsrScopeEntries $Reg $Scope)
+    $forbidden = @(); $allowed = @()
+    if ($Scope -ieq 'all') { }
+    elseif ($own.Count -eq 1 -and $own[0].Seat -eq 'enterprise' -and $Scope -ine 'firm') {
+        # Another entry's home and roots are closed. What flows firm to enterprise stays open:
+        # product roots (clientRead paths, repo git data), the firm home's skills, and this Dossier copy.
+        $forbidden = @(foreach ($o in @($Reg.Entries | Where-Object { $_.Key -ne $own[0].Key })) { $o.Home; $o.Roots; $o.FormerRoots })
+        $allowed = @(@(Get-DsrProducts $Reg | ForEach-Object { $_.Roots[0] }) + (Join-Path (Get-DsrDefaultHome) 'skills') + (Split-Path $PSScriptRoot -Parent))
+    } else {
+        $forbidden = @(foreach ($o in @($Reg.Entries | Where-Object { $_.Seat -eq 'enterprise' })) { $o.Home; $o.Roots; $o.FormerRoots })
+    }
+    $script:DsrScope = [pscustomobject]@{ Name = $Scope; Forbidden = @($forbidden | Where-Object { $_ }); Allowed = @($allowed | Where-Object { $_ }) }
+}
+
+function Assert-DsrInScope([string] $Path) {
+    if (-not $script:DsrScope -or -not $script:DsrScope.Forbidden.Count) { return }
+    $p = ConvertFrom-DsrDevicePath $Path
+    foreach ($f in $script:DsrScope.Forbidden) {
+        if (-not (Test-DsrUnder $p $f)) { continue }
+        if (@($script:DsrScope.Allowed | Where-Object { Test-DsrUnder $p $_ }).Count) { continue }
+        throw "scope '$($script:DsrScope.Name)' does not cover $Path"
+    }
+}
+
+function Test-DsrInScope([string] $Path) { try { Assert-DsrInScope $Path; return $true } catch { return $false } }
+
+function Test-DsrScopedSamePath([string] $A, [string] $B) {
+    if (-not (Test-DsrInScope $A) -or -not (Test-DsrInScope $B)) { return $false }
+    return (Test-DsrSamePath $A $B)
+}
+
+function Test-DsrScoped([string] $Path,[string] $PathType = 'Any') { Assert-DsrInScope $Path; return (Test-Path -LiteralPath $Path -PathType $PathType) }
+
+function Read-DsrScoped([string] $Path) { Assert-DsrInScope $Path; return [IO.File]::ReadAllText($Path) }
+
+function Get-DsrScopedItem([string] $Path) { Assert-DsrInScope $Path; return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) }
+
+function Get-DsrScopedChildren([string] $Path, [string] $Filter = '', [switch] $File, [switch] $Directory, [switch] $Quiet) {
+    Assert-DsrInScope $Path
+    $a = @{ LiteralPath = $Path; Force = $true }
+    if ($Filter) { $a.Filter = $Filter }
+    if ($File) { $a.File = $true }
+    if ($Directory) { $a.Directory = $true }
+    if ($Quiet) { $a.ErrorAction = 'SilentlyContinue' }
+    return @(Get-ChildItem @a)
+}
+
+function New-DsrScopedDir([string] $Path) { Assert-DsrInScope $Path; New-Item -ItemType Directory -Path $Path -Force | Out-Null }
+
+function New-DsrScopedJunction([string] $Path, [string] $Target) { Assert-DsrInScope $Path; New-Item -ItemType Junction -Path $Path -Target $Target | Out-Null }
+
+function Remove-DsrScoped([string] $Path, [switch] $Recurse, [switch] $Link) {
+    Assert-DsrInScope $Path
+    if ($Link) { [IO.Directory]::Delete($Path) }
+    elseif ($Recurse) { Remove-Item -LiteralPath $Path -Recurse -Force }
+    else { Remove-Item -LiteralPath $Path }
+}
+
+function Write-DsrScoped([string] $Path, [string] $Text, [switch] $NoBackup) {
+    Assert-DsrInScope $Path
+    $dir = Split-Path $Path -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not $NoBackup -and (Test-Path -LiteralPath $Path)) { Copy-Item -LiteralPath $Path -Destination ("{0}.{1:yyyyMMdd-HHmmss-fff}.bak" -f $Path, (Get-Date)) -Force }
+    [IO.File]::WriteAllText($Path, $Text, [Text.UTF8Encoding]::new($false))
+}
+
 function Get-DsrStateFile([string] $HomePath) {
     if (Test-DsrDefaultHome $HomePath) { return ((Get-DsrDefaultHome) + '.json') }
     return (Join-Path $HomePath '.claude.json')
@@ -529,8 +642,8 @@ function Read-DsrIdentity([string] $HomePath) {
     # Status: ok | no-state-file | unreadable | no-login
     $file = Get-DsrStateFile $HomePath
     $out = [pscustomobject]@{ Status = ''; File = $file; Email = ''; Org = ''; OrgName = '' }
-    if (-not (Test-Path -LiteralPath $file)) { $out.Status = 'no-state-file'; return $out }
-    try { $j = [IO.File]::ReadAllText($file) | ConvertFrom-Json } catch { $out.Status = 'unreadable'; return $out }
+    if (-not (Test-DsrScoped $file)) { $out.Status = 'no-state-file'; return $out }
+    try { $j = Read-DsrScoped $file | ConvertFrom-Json } catch { $out.Status = 'unreadable'; return $out }
     if ($null -eq $j -or -not $j.PSObject.Properties['oauthAccount'] -or -not $j.oauthAccount) { $out.Status = 'no-login'; return $out }
     $out.Email = [string]$j.oauthAccount.emailAddress
     $out.Org = [string]$j.oauthAccount.organizationUuid
@@ -601,7 +714,7 @@ function Get-DsrReadableRoots($Reg, $Entry) {
     }
     if ($Entry.Kind -ne 'client') { return @() }
     return @(foreach ($p in (Get-DsrProducts $Reg)) {
-        if (Test-DsrProductReadable $Entry $p) { Get-DsrClientReadPaths $p | Where-Object { Test-Path -LiteralPath $_ } }
+        if (Test-DsrProductReadable $Entry $p) { Get-DsrClientReadPaths $p | Where-Object { Test-DsrScoped $_ } }
     })
 }
 
