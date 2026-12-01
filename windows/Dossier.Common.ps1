@@ -392,6 +392,7 @@ function Read-DsrRegistry([string] $Scope = 'all') {
         Agents        = $agents
         Permissions   = $perms
         Entries       = $entries.ToArray()
+        Raw           = $raw
     }
 }
 
@@ -489,7 +490,7 @@ function Get-DsrForkStatus([string] $ClientRepo, [string] $ProductRepo) {
     return $o
 }
 
-function Get-DsrProductStatus($Reg, $Client) {
+function Get-DsrProductStatus($Reg, $Client, [switch] $NoForks) {
     # What a client home may know about the products it is based on: only readable paths, heads
     # of fully readable repos, and for each fork its base, distance and changed file names.
     # Never commit messages.
@@ -502,12 +503,12 @@ function Get-DsrProductStatus($Reg, $Client) {
                 $rp = Join-Path $p.Roots[0] $r.Dir
                 [ordered]@{ dir = $r.Dir; path = $rp; head = $(if (Test-DsrScoped (Join-Path $rp '.git')) { [string](git -C $rp rev-parse HEAD 2>$null) } else { $null }) }
             })
-            $x.forks = @(foreach ($cr in @($Client.Repos | Where-Object { $_.From -and $_.From.Product -ceq $p.Key })) {
+            if (-not $NoForks) { $x.forks = @(foreach ($cr in @($Client.Repos | Where-Object { $_.From -and $_.From.Product -ceq $p.Key })) {
                 $f = [ordered]@{ dir = $cr.Dir; productRepo = $cr.From.Repo }
                 $s = if (Test-DsrRepoClientReadable $p $cr.From.Repo) { Get-DsrForkStatus (Join-Path $Client.Roots[0] $cr.Dir) (Join-Path $p.Roots[0] $cr.From.Repo) } else { [ordered]@{ state = 'product-repo-not-readable' } }
                 foreach ($k in $s.Keys) { $f[$k] = $s[$k] }
                 $f
-            })
+            }) }
         }
         $x
     })
@@ -643,6 +644,101 @@ function Get-DsrPinRunRefusal($Reg, [string] $Scope, [string] $ScriptRoot) {
         break
     }
     return $null
+}
+
+# A run from the pinned copy of the enterprise entry named by -Scope: returns that entry and closes the scope to the
+# firm skills folder, since its content inputs come from accepted\.
+function Enter-DsrPinRun($Reg, [string] $Scope, [string] $ScriptRoot) {
+    $e = @(Get-DsrScopeEntries $Reg $Scope | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -ceq $Scope })[0]
+    if (-not $e -or -not (Test-DsrPinned $e) -or -not (Test-DsrPinnedCopy $e $ScriptRoot)) { return $null }
+    $skills = Join-Path (Get-DsrDefaultHome) 'skills'
+    $script:DsrScope.Allowed = @($script:DsrScope.Allowed | Where-Object { -not [string]::Equals($_, $skills, [StringComparison]::OrdinalIgnoreCase) })
+    return $e
+}
+
+function Get-DsrAcceptedDir($Entry) { return (Join-Path (Get-DsrPinDir $Entry) 'accepted') }
+
+# The accepted\ inputs a pinned Sync needs and doesn't find: personal.md, skills\<name>\, agents\<name>.md.
+function Get-DsrAcceptedMissing($Reg, $Entry) {
+    $acc = Get-DsrAcceptedDir $Entry
+    $missing = @()
+    if ($Reg.PersonalRules -and -not (Test-DsrScoped (Join-Path $acc 'personal.md') Leaf)) { $missing += 'personal.md' }
+    foreach ($n in $Reg.SharedSkills) { if (-not (Test-DsrScoped (Join-Path $acc "skills\$n") Container)) { $missing += "skills\$n" } }
+    foreach ($a in @(Get-DsrEntryAgents $Reg $Entry)) { if (-not (Test-DsrScoped (Join-Path $acc "agents\$($a.Name).md") Leaf)) { $missing += "agents\$($a.Name).md" } }
+    return $missing
+}
+
+function Get-DsrTextHash([string] $Text) { return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant() }
+
+# The inputs trusted.json pins that can't be snapshotted into accepted\, as name -> SHA-256. Registry values come from
+# the text Read-DsrRegistry parsed ($Reg.Raw), never a fresh read; the listing and git data are read from disk now.
+# The client's own repos are not read: only the product side is hashed.
+function Get-DsrTrustHashes($Reg, $Entry) {
+    $h = [ordered]@{}
+    function Put([string] $Name, $Value) { $h[$Name] = Get-DsrTextHash (ConvertTo-Json -InputObject $Value -Depth 10 -Compress) }
+    $raw = $Reg.Raw
+    Put 'registry:entry' (@($raw.clients | Where-Object { $_.key -ceq $Entry.Key })[0])
+    Put 'registry:workspaceRoot' $raw.workspaceRoot
+    Put 'registry:permissions.allow' $(if ($Entry.SharedPermissions) { $raw.permissions.allow } else { $null })
+    Put 'registry:agents.source' $raw.agents.source
+    Put 'registry:agents.roles' $raw.agents.roles
+    Put 'registry:sharedSkills' $raw.sharedSkills
+    Put 'registry:personalRules' $raw.personalRules
+    Put 'registry:gui' $raw.gui
+    foreach ($p in @($raw.products | Where-Object { $_ -and $_.key -cin $Entry.BasedOn })) {
+        Put "registry:product:$($p.key)" ([ordered]@{ root = $p.root; clientRead = $p.clientRead; enterpriseRead = $p.enterpriseRead; repos = $p.repos })
+    }
+    foreach ($o in @($Reg.Entries | Where-Object { $_.Key -cne $Entry.Key })) {
+        Put "registry:other:$($o.Key)" ([ordered]@{ roots = $o.Roots; home = $o.Home; formerRoots = $o.FormerRoots })
+    }
+    foreach ($p in @(Get-DsrProducts $Reg | Where-Object { $_.Key -cin $Entry.BasedOn -and (Test-DsrProductReadable $Entry $_) })) {
+        $names = [string[]]@(Get-DsrProductReadDenies $p | ForEach-Object { "$($_.Path)|$($_.IsFile)" })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        Put "listing:$($p.Key)" $names
+    }
+    foreach ($s in @(Get-DsrProductStatus $Reg $Entry -NoForks | Where-Object { $_.readable })) { Put "git:$($s.key)" ([ordered]@{ paths = $s.paths; repos = $s.repos }) }
+    return $h
+}
+
+# Lines saying which pinned inputs differ from trusted.json's "inputs" map; empty when they all match.
+# Other top-level fields in trusted.json belong to the pane and are not read.
+function Get-DsrTrustMismatch($Reg, $Entry) {
+    $file = Join-Path (Get-DsrPinDir $Entry) 'trusted.json'
+    try { $t = (Read-DsrScoped $file) | ConvertFrom-Json -AsHashtable } catch { return @("Refused: $file can't be read: $($_.Exception.Message)") }
+    if ($t -isnot [System.Collections.IDictionary] -or $t['inputs'] -isnot [System.Collections.IDictionary]) { return @("Refused: $file has no inputs map.") }
+    $now = Get-DsrTrustHashes $Reg $Entry
+    $names = @($now.Keys) + @($t['inputs'].Keys | Where-Object { $_ -notin $now.Keys })
+    return @(foreach ($n in $names) {
+        $a = [string]$now[$n]; $b = [string]$t['inputs'][$n]
+        if ($a -ine $b) { "Refused: $n changed since it was accepted (hash $(if ($a) { $a } else { 'none' }), expected $(if ($b) { $b } else { 'none' }))." }
+    })
+}
+
+$script:DsrSkillMarker = '.dossier-copy'
+
+# SHA-256 over a folder's files (relative path and content), ignoring the marker; links inside are not followed.
+function Get-DsrScopedTreeHash([string] $Path) {
+    Assert-DsrInScope $Path
+    $root = (Get-Item -LiteralPath $Path -Force).FullName.TrimEnd('\')
+    $lines = [string[]]@(foreach ($f in Get-ChildItem -LiteralPath $Path -Recurse -File -Force) {
+        $rel = $f.FullName.Substring($root.Length + 1)
+        if ($rel -cne $script:DsrSkillMarker) { "$rel|$((Get-FileHash -LiteralPath $f.FullName).Hash)" }
+    })
+    [Array]::Sort($lines, [StringComparer]::Ordinal)
+    return (Get-DsrTextHash ($lines -join "`n"))
+}
+
+# Copies the files of $From into a new folder $To and marks it as dossier's, so a later Sync may replace or remove it.
+function Copy-DsrScopedTree([string] $From, [string] $To) {
+    Assert-DsrInScope $From; Assert-DsrInScope $To
+    $root = (Get-Item -LiteralPath $From -Force).FullName.TrimEnd('\')
+    New-Item -ItemType Directory -Path $To -Force | Out-Null
+    foreach ($f in Get-ChildItem -LiteralPath $From -Recurse -File -Force) {
+        $dst = Join-Path $To $f.FullName.Substring($root.Length + 1)
+        New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
+        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+    }
+    [IO.File]::WriteAllText((Join-Path $To $script:DsrSkillMarker), '')
 }
 
 function Read-DsrScoped([string] $Path) { Assert-DsrInScope $Path; return [IO.File]::ReadAllText($Path) }

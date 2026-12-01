@@ -1964,11 +1964,22 @@ try {
         Check "pin: from the pinned copy with no accepted folder it refuses, exit 1, nothing written ($($a -join ' '))" ($r.Code -eq 1 -and $r.Err -match "Refused: 'acme' has trusted\.json but no accepted" -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned one\.') "$($r.Out) $($r.Err)"
     }
     New-Item -ItemType Directory -Path "$pinDir\accepted" | Out-Null
+    function Write-Trust { $x = Read-DsrRegistry -Scope acme; Set-DsrScope $x 'acme'; $t = ([ordered]@{ version = 1; inputs = (Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme')); pane = [ordered]@{ console = 'not read by Sync' } } | ConvertTo-Json -Depth 6); $script:DsrScope = $null; [IO.File]::WriteAllText("$pinDir\trusted.json", $t); return $t }
+    $before = Snap @($aHome, $aRoot)
     $r = RunExe 'pwsh' @('-NoProfile', '-File', "$pinBin\windows\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+    Check 'pin: an accepted folder without personal.md refuses, exit 1, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: accepted\\ in \S+ lacks personal\.md' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    [IO.File]::WriteAllText("$pinDir\accepted\personal.md", "# Personal`n`nNo commits.`nPinned one.`n")
+    $before = Snap @($aHome, $aRoot)
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nLive only.`n")
+    $r = RunExe 'pwsh' @('-NoProfile', '-File', "$pinBin\windows\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+    Check 'pin: a trusted.json with no inputs map refuses, exit 1, nothing written' ($r.Code -eq 1 -and $r.Err -match 'has no inputs map' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $trustText = Write-Trust
+    $r = RunExe 'pwsh' @('-NoProfile', '-File', "$pinBin\windows\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+    Check 'pin: from the pinned copy -Scope acme syncs the home, from accepted\ and not the live rules' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\CLAUDE.md") -notmatch 'Live only') "$($r.Out) $($r.Err)"
     Check 'pin: from the pinned copy -Scope acme syncs the home' ($r.Code -eq 0 -and $r.Out -notmatch 'skip' -and (Get-Content -Raw "$aHome\CLAUDE.md") -match 'Pinned one\.') "$($r.Out) $($r.Err)"
     $cmds = @((Read-Json "$aHome\settings.json").hooks.SessionStart.hooks | ForEach-Object { $_.command })
     Check 'pin: the pinned run points acme''s guard hooks at the pinned copy' (@($cmds -like '*dossier-gui/bin/windows/dossier-guard.ps1*').Count -gt 0) ($cmds -join ' ')
-    Check 'pin: trusted.json untouched by the pinned run' ([IO.File]::ReadAllText("$pinDir\trusted.json") -ceq '{"fixture":true}')
+    Check 'pin: trusted.json untouched by the pinned run' ([IO.File]::ReadAllText("$pinDir\trusted.json") -ceq $trustText)
     $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
     Check 'pin: doctor reports the home as pinned' ($r.Out -match 'ok\s+\[acme\] pinned: \S*dossier-gui\\trusted\.json' -and $r.Out -notmatch 'FAIL\s+\[') $r.Out
 
@@ -1994,6 +2005,28 @@ try {
             $r = Run 'Sync-Dossier.ps1' $a
             Check "pin: a repo run reads nothing under the pinned home ($($a -join ' '))" ($r.Code -eq 2 -and $r.Err -notmatch 'denied|Unauthorized|Failed' -and $r.Out -notmatch "Next for 'acme'" -and $r.Out -match 'managed by its pinned copy') "$($r.Out) $($r.Err)"
         }
+        $r = Run 'Test-Dossier.ps1' @()
+        Check 'pin: the all doctor reads nothing under the pinned home and skips it with one line' ($r.Err -notmatch 'denied|Unauthorized' -and $r.Out -match 'ok\s+\[acme\] pinned: managed by its pinned copy, not checked here; run Test from .*dossier-gui\\bin' -and @($r.Out -split "`n" | Where-Object { $_ -match '\[acme\]' }).Count -eq 1 -and $r.Out -notmatch 'FAIL\s+\[acme\]') "$($r.Out) $($r.Err)"
+        $r = Run 'Test-Dossier.ps1' @('-Json')
+        $j = J $r
+        Check 'pin: the all doctor -Json has the skip as one ok finding for acme' ($j -and @($j.findings | Where-Object { $_.entry -ceq 'acme' }).Count -eq 1 -and @($j.findings | Where-Object { $_.entry -ceq 'acme' })[0].level -ceq 'ok') "$($r.Out) $($r.Err)"
+        # the doctor's read helpers swallow access errors, so the ACL deny alone can't see a quiet read: trace every scoped path the doctor touches
+        $log = "$tmp\scope-trace.txt"
+        $allowedPin = @($pinDir, "$pinDir\trusted.json", $pinBin)
+        foreach ($a in @(@(), @('-Json'))) {
+            Remove-Item -LiteralPath $log -Force -ErrorAction SilentlyContinue
+            $hook = ". `"$win\Dossier.Common.ps1`"`n`$__orig = `${function:Assert-DsrInScope}`nfunction Assert-DsrInScope([string] `$Path) { Add-Content -LiteralPath '$log' -Value `$Path; & `$__orig `$Path }"
+            $traced = ([IO.File]::ReadAllText("$win\Test-Dossier.ps1")).Replace('. "$PSScriptRoot\Dossier.Common.ps1"', $hook).Replace('$PSScriptRoot', "'$win'")
+            [IO.File]::WriteAllText("$tmp\trace-doctor.ps1", $traced)
+            $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$tmp\trace-doctor.ps1") + $a) $tmp
+            $touched = @(Get-Content -LiteralPath $log | Where-Object { $_ -and ($_.StartsWith($aHome, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($aRoot, [StringComparison]::OrdinalIgnoreCase)) } | Where-Object { $_ -notin $allowedPin })
+            Check "pin: the all doctor touches nothing under the pinned home or root but its link status and trusted.json ($($a -join ' '))" ($r.Code -eq 0 -and $touched.Count -eq 0 -and (Test-Path -LiteralPath $log)) "$($touched -join ' | ') $($r.Out) $($r.Err)"
+        }
+        Write-Registry @($acme, (With $widget @{ repos = @(@{ remote = $src2; dir = 'pin-app' }) }))
+        $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Apply')
+        Check 'pin: import -Apply of another key reads nothing under the pinned home, its doctor skips it, exit 2' ($r.Code -eq 2 -and $r.Err -notmatch 'denied|Unauthorized|Failed' -and $r.Out -match 'ok\s+\[acme\] pinned: managed by its pinned copy' -and (Test-Path "$ws\clients\widgetco\pin-app\.git")) "$($r.Out) $($r.Err)"
+        Remove-Item -LiteralPath "$ws\clients\widgetco\pin-app" -Recurse -Force
+        Write-Registry @($acme, $widget)
     } finally {
         foreach ($f in $denied) { & icacls $f /remove:d $me | Out-Null }
     }
@@ -2025,6 +2058,8 @@ try {
         Check 'pin: a run from the target of a linked bin is not the pinned copy, it skips, exit 2' ($r.Code -eq 2 -and $r.Out -match 'managed by its pinned copy') "$($r.Out) $($r.Err)"
         $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
         Check 'pin: doctor fails a pinned home whose bin is a link' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[acme\] pinned, but .* is a link') $r.Out
+        $r = Run 'Test-Dossier.ps1' @()
+        Check 'pin: the all doctor fails a pinned home whose bin is a link, with that one line for it' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[acme\] pinned, but .* is a link' -and @($r.Out -split "`n" | Where-Object { $_ -match '\[acme\]' }).Count -eq 1) $r.Out
     } finally {
         [IO.Directory]::Delete($pinBin)
         Move-Item $realBin $pinBin
@@ -2045,12 +2080,14 @@ try {
                 Check "pin: $n $($a -join ' ') from the pinned copy by its real path behind a junction refuses, exit 1, nothing written" ($r.Code -eq 1 -and ($r.Out + $r.Err) -match 'Refused|FAIL' -and (Snap @($wHome, "$tmp\.claude")) -eq $wBefore) "$($r.Out) $($r.Err)"
             }
         }
+        $null = Write-Trust
         $r = RunExe 'pwsh' @('-NoProfile', '-File', "$realBinRun\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
         Check 'pin: -Scope acme from the pinned copy by its real path behind a junction still runs' ($r.Code -eq 0 -and (Snap @($wHome, "$tmp\.claude")) -eq $wBefore) "$($r.Out) $($r.Err)"
     } finally {
         [IO.Directory]::Delete("$tmp\.claude-homes")
         Move-Item $realHomes "$tmp\.claude-homes"
     }
+    $trustText = Write-Trust
     $before = Snap @($aHome, $aRoot)
 
     # -PlanHash with a skipped pinned home
@@ -2062,6 +2099,149 @@ try {
     Check 'pin: a wrong plan hash still refuses, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: the plan changed' -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -notmatch 'Pinned three\.') "$($r.Out) $($r.Err)"
     $r = RunInProc 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
     Check 'pin: -Apply -PlanHash run in-process applies the other homes and skips the pinned one, exit 2' ($r.Code -eq 2 -and $r.Err -notmatch 'not recognized' -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned three\.' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+
+    # --- a pinned run reads accepted\ and checks trusted.json
+    function PinRun([string] $Script, [string[]] $A) { return (RunExe 'pwsh' (@('-NoProfile', '-File', "$pinBin\windows\$Script") + $A) $tmp) }
+    $roster = "$tmp\.dossier\agents"; $liveSkill = "$tmp\.claude\skills\sk1"; $livePersonal = "$tmp\.dossier\personal.md"
+    foreach ($n in 'bob', 'rae') { Agent $n 'LIVE body' }
+    New-Item -ItemType Directory -Path $liveSkill -Force | Out-Null
+    [IO.File]::WriteAllText("$liveSkill\SKILL.md", 'LIVE skill')
+    [IO.File]::WriteAllText($livePersonal, "# Personal`n`nNo commits.`nLive only.`n")
+    $acmeP = With $acme @{ basedOn = @('coreprod') }
+    $coreP = With $core @{ enterpriseRead = $true; clientRead = @('docs', 'core-repo'); repos = @(@{ remote = $src2; dir = 'core-repo' }) }
+    $coreRepo = "$ws\products\coreprod\core-repo"
+    RunExe 'git' @('clone', '-q', '--', $src2, $coreRepo) $tmp | Out-Null
+    function SetReg($A = $acmeP, $W = $widget, $C = $coreP, $Perm = $null) { Write-Registry @($A, $W) -Shared @('sk1') -Products @($C) -Agents $team -Permissions $Perm }
+    SetReg
+    $acc = "$pinDir\accepted"
+    New-Item -ItemType Directory -Path "$acc\agents" -Force | Out-Null
+    [IO.File]::WriteAllText("$acc\personal.md", "# Personal`n`nNo commits.`nAccepted rules.`n")
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'accepted: missing agents and shared skills refuse, exit 1, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: accepted\\ in \S+ lacks skills\\sk1, agents\\bob\.md, agents\\rae\.md\. Nothing was written' -and $r.Out -eq '') "$($r.Out) $($r.Err)"
+    foreach ($n in 'bob', 'rae') { [IO.File]::WriteAllText("$acc\agents\$n.md", "---`nname: $n`ndescription: test agent $n`nmemory: user`ncolor: blue`n---`n`nACCEPTED body`n") }
+    New-Item -ItemType Directory -Path "$acc\skills\sk1" -Force | Out-Null
+    [IO.File]::WriteAllText("$acc\skills\sk1\SKILL.md", 'ACCEPTED skill')
+    $aBefore = Snap @($aHome, $aRoot)
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'accepted: an accepted folder that is complete but a trusted.json that predates the registry refuses, exit 1' ($r.Code -eq 1 -and $r.Err -match 'Refused: registry:\S+ changed since it was accepted \(hash \S+, expected \S+\)' -and (Snap @($aHome, $aRoot)) -eq $aBefore) "$($r.Out) $($r.Err)"
+
+    $x = Read-DsrRegistry -Scope acme; Set-DsrScope $x 'acme'
+    $h1 = Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme')
+    Check 'trust hashes: the registry entry, each global field, the based-on product, every other entry, the listing and the repo heads' (($h1.Keys -join ',') -ceq 'registry:entry,registry:workspaceRoot,registry:permissions.allow,registry:agents.source,registry:agents.roles,registry:sharedSkills,registry:personalRules,registry:gui,registry:product:coreprod,registry:other:firm,registry:other:coreprod,registry:other:widgetco,listing:coreprod,git:coreprod') ($h1.Keys -join ',')
+    Check 'accepted: the pinned copy closes the scope to the firm skills, a terminal run does not' ((Test-DsrInScope $liveSkill) -and $null -ne (Enter-DsrPinRun $x 'acme' "$pinBin\windows") -and -not (Test-DsrInScope $liveSkill) -and (Test-DsrInScope "$acc\personal.md") -and $null -eq (Enter-DsrPinRun $x 'acme' $win))
+    $script:DsrScope = $null
+    SetReg (With $acmeP @{ name = 'Acme Two' })
+    $x2 = Read-DsrRegistry -Scope acme; Set-DsrScope $x2 'acme'
+    Check 'trust hashes: a registry hash comes from the text parsed at start, not a fresh read' ((Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme'))['registry:entry'] -ceq $h1['registry:entry'] -and (Get-DsrTrustHashes $x2 (Find-DsrEntry $x2 'acme'))['registry:entry'] -cne $h1['registry:entry'])
+    $script:DsrScope = $null
+    SetReg
+
+    $acmeF = With $acmeP @{ repos = @(@{ remote = $src2; dir = 'fork-app'; from = @{ product = 'coreprod'; repo = 'core-repo' } }) }
+    SetReg $acmeF
+    $y = Read-DsrRegistry -Scope acme; Set-DsrScope $y 'acme'
+    $script:forkCalls = 0; $origFork = ${function:Get-DsrForkStatus}
+    function Get-DsrForkStatus([string] $ClientRepo, [string] $ProductRepo) { $script:forkCalls++; return [ordered]@{ state = 'mock'; base = $null; behind = 0; changed = @() } }
+    $null = Get-DsrProductStatus $y (Find-DsrEntry $y 'acme')
+    $withForks = $script:forkCalls
+    $hy = Get-DsrTrustHashes $y (Find-DsrEntry $y 'acme')
+    $trustCalls = $script:forkCalls - $withForks
+    ${function:Get-DsrForkStatus} = $origFork
+    $script:DsrScope = $null
+    SetReg
+    Check 'trust hashes: the check reads none of the client''s repos (no fork pass), the product side is still hashed' ($withForks -gt 0 -and $trustCalls -eq 0 -and $hy.Contains('git:coreprod')) "forks $withForks, trust $trustCalls"
+
+    $trustText = Write-Trust
+    New-Item -ItemType Directory -Path "$aHome\skills" -Force | Out-Null
+    New-Item -ItemType Junction -Path "$aHome\skills\sk1" -Target $liveSkill | Out-Null
+    $liveSk2 = "$tmp\.claude\skills\sk2"
+    New-Item -ItemType Directory -Path $liveSk2 -Force | Out-Null
+    [IO.File]::WriteAllText("$liveSk2\SKILL.md", 'LIVE sk2')
+    New-Item -ItemType Junction -Path "$aHome\skills\sk2" -Target $liveSk2 | Out-Null
+    New-Item -ItemType Directory -Path "$aHome\skills\old", "$aHome\skills\own" -Force | Out-Null
+    [IO.File]::WriteAllText("$aHome\skills\old\SKILL.md", 'dropped'); [IO.File]::WriteAllText("$aHome\skills\old\$script:DsrSkillMarker", '')
+    [IO.File]::WriteAllText("$aHome\skills\own\SKILL.md", 'the user''s own')
+    $denied = @($roster, "$tmp\.claude\skills", $livePersonal)
+    try {
+        foreach ($d in $denied) { & icacls $d /deny "${me}:$(if ((Get-Item -LiteralPath $d).PSIsContainer) { '(OI)(CI)' })(RX)" | Out-Null }
+        $probe = $false; try { [IO.File]::ReadAllText("$roster\bob.md") | Out-Null } catch { $probe = $true }
+        Check 'accepted: the ACL deny really blocks the roster' $probe
+        $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    } finally {
+        foreach ($d in $denied) { & icacls $d /remove:d $me | Out-Null }
+    }
+    Check 'accepted: with the roster, the live rules and ~/.claude\skills unreadable the pinned run still syncs, exit 0' ($r.Code -eq 0 -and $r.Err -notmatch 'denied|Unauthorized|Failed') "$($r.Out) $($r.Err)"
+    Check 'accepted: agent copies are the accepted files, not the roster''s' ((Get-Content -Raw "$aHome\agents\bob.md") -match 'ACCEPTED body' -and (Get-Content -Raw "$aHome\agents\bob.md") -notmatch 'LIVE' -and (Get-Content -Raw "$aHome\agents\rae.md") -match 'ACCEPTED body')
+    Check 'accepted: the home CLAUDE.md is the accepted rules, not the live ones' ((Get-Content -Raw "$aHome\CLAUDE.md") -match 'Accepted rules\.' -and (Get-Content -Raw "$aHome\CLAUDE.md") -notmatch 'Live only')
+    $sk1 = Get-Item -LiteralPath "$aHome\skills\sk1"
+    Check 'accepted: the shared skill is a copy of accepted\skills, replacing a link to ~/.claude\skills' (-not $sk1.LinkType -and (Get-Content -Raw "$aHome\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill' -and (Test-Path "$aHome\skills\sk1\$script:DsrSkillMarker") -and $r.Out -match 'copy \S+ -> \S+sk1' -and (Get-Content -Raw "$liveSkill\SKILL.md") -ceq 'LIVE skill')
+    Check 'accepted: a link left from a terminal run to a skill since dropped from sharedSkills is unlinked, the live skill untouched' (-not (Test-Path -LiteralPath "$aHome\skills\sk2") -and (Get-Content -Raw "$liveSk2\SKILL.md") -ceq 'LIVE sk2' -and $r.Out -match 'unlink \S+sk2')
+    Check 'accepted: a dropped copy is removed, a folder dossier did not write is left alone' (-not (Test-Path -LiteralPath "$aHome\skills\old") -and (Get-Content -Raw "$aHome\skills\own\SKILL.md") -match 'own')
+    Check 'accepted: trusted.json and accepted\ untouched by the run' ([IO.File]::ReadAllText("$pinDir\trusted.json") -ceq $trustText -and (Get-Content -Raw "$acc\personal.md") -match 'Accepted rules\.')
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme')
+    Check 'accepted: a second run is in sync, exit 0' ($r.Code -eq 0 -and $r.Out -match 'In sync\.') "$($r.Out) $($r.Err)"
+    Check 'accepted: the home CLAUDE.md source line is the accepted copy and says changes come in by accepting' ((Get-Content -Raw "$aHome\CLAUDE.md") -match ('source: ' + [regex]::Escape("$acc\personal.md") + ' - changes come in when they are accepted in the enterprise pane') -and (Get-Content -Raw "$aHome\CLAUDE.md") -notmatch 'edit that, then run Sync-Dossier' -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'edit that, then run Sync-Dossier')
+
+    [IO.File]::WriteAllText("$aHome\skills\sk1\SKILL.md", 'EDITED in the home')
+    [IO.File]::WriteAllText("$aHome\skills\sk1\extra.txt", 'added in the home')
+    Check 'accepted: editing the shared skill in the home leaves accepted\ alone' ((Get-Content -Raw "$acc\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill' -and -not (Test-Path "$acc\skills\sk1\extra.txt"))
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'accepted: the next run restores the copy from accepted\' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill' -and -not (Test-Path "$aHome\skills\sk1\extra.txt") -and (Get-Content -Raw "$acc\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill') "$($r.Out) $($r.Err)"
+
+    $r = PinRun 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'accepted: the doctor from the pinned copy compares agent copies with accepted\, not the roster' ($r.Out -match 'ok\s+\[acme\] agents: bob' -and $r.Out -notmatch 'agents out of date') $r.Out
+    [IO.File]::WriteAllText("$acc\agents\bob.md", ([IO.File]::ReadAllText("$acc\agents\bob.md")).Replace('ACCEPTED body', 'ACCEPTED two'))
+    $r = PinRun 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'accepted: the doctor from the pinned copy flags an accepted agent the home does not have yet' ($r.Out -match 'WARN\s+\[acme\] agents out of date: bob ') $r.Out
+    [IO.File]::WriteAllText("$acc\agents\bob.md", ([IO.File]::ReadAllText("$acc\agents\bob.md")).Replace('ACCEPTED two', 'ACCEPTED body'))
+
+    function TrustRefuses([string] $Label, [string] $Name) {
+        $b = Snap @($aHome, $aRoot)
+        foreach ($a in @(@('-Scope', 'acme', '-Apply'), @('-Scope', 'acme'))) {
+            $r = PinRun 'Sync-Dossier.ps1' $a
+            Check "trust: $Label refuses ($($a -join ' '))" ($r.Code -eq 1 -and $r.Err -match "Refused: $([regex]::Escape($Name)) changed since it was accepted \(hash \S+, expected \S+\)\." -and $r.Err -match 'Nothing was written' -and (Snap @($aHome, $aRoot)) -eq $b) "$($r.Out) $($r.Err)"
+        }
+    }
+    SetReg (With $acmeP @{ name = 'Acme Two' }); TrustRefuses 'a changed own entry' 'registry:entry'
+    SetReg -Perm @{ allow = @('Bash(ls:*)') }; TrustRefuses 'a changed global field' 'registry:permissions.allow'
+    SetReg -W (With $widget @{ root = '~/workspace/clients/widgetco2' }); TrustRefuses 'another entry''s changed root' 'registry:other:widgetco'
+    SetReg -C (With $coreP @{ clientRead = @('docs', 'core-repo', 'secret') }); TrustRefuses 'a based-on product''s changed clientRead' 'registry:product:coreprod'
+    Write-Registry @($acmeP, $widget, (Client @{ key = 'extra'; root = '~/workspace/clients/extra' })) -Shared @('sk1') -Products @($coreP) -Agents $team; TrustRefuses 'an entry added to the registry' 'registry:other:extra'
+    Write-Registry @($acmeP) -Shared @('sk1') -Products @($coreP) -Agents $team; TrustRefuses 'an entry removed from the registry' 'registry:other:widgetco'
+    SetReg
+    New-Item -ItemType Directory -Path "$ws\products\coreprod\newdir" | Out-Null
+    TrustRefuses 'a new folder in the product listing' 'listing:coreprod'
+    Remove-Item -LiteralPath "$ws\products\coreprod\newdir"
+    $null = Commit $coreRepo 'd.txt'
+    TrustRefuses 'a new commit in a product repo' 'git:coreprod'
+    $trustText = Write-Trust
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme')
+    Check 'trust: accepting the changes (a rewritten trusted.json) lets the run through' ($r.Code -eq 0 -and $r.Err -notmatch 'Refused') "$($r.Out) $($r.Err)"
+    SetReg (With $acmeP @{ name = 'Acme Two' })
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Json')
+    Check 'trust: -Json is refused the same way, with nothing on stdout' ($r.Code -eq 1 -and $r.Out -eq '' -and $r.Err -match 'registry:entry changed') "$($r.Out) $($r.Err)"
+    SetReg
+
+    # Import hands Sync the registry it read once; the check holds there too
+    $acmeI = With $acmeP @{ repos = @(@{ remote = $src2; dir = 'acme-app' }) }
+    SetReg $acmeI
+    $r = PinRun 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme', '-Apply')
+    Check 'trust: import from the pinned copy refuses on a changed registry and clones nothing' ($r.Code -eq 1 -and $r.Err -match 'Refused: registry:entry changed since it was accepted' -and $r.Err -match 'nothing cloned' -and -not (Test-Path "$aRoot\acme-app")) "$($r.Out) $($r.Err)"
+    $trustText = Write-Trust
+    $r = PinRun 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme', '-Apply')
+    Check 'trust: import from the pinned copy with the registry accepted clones, exit 0' ($r.Code -eq 0 -and (Test-Path "$aRoot\acme-app\.git") -and $r.Err -notmatch 'Refused') "$($r.Out) $($r.Err)"
+
+    # -PlanHash with a pinned run
+    [IO.File]::WriteAllText("$acc\personal.md", "# Personal`n`nNo commits.`nAccepted again.`n")
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Json')
+    $preview = J $r
+    Check 'accepted: -Json preview from the pinned copy plans the CLAUDE.md change' ($r.Code -eq 0 -and (PlanShape $preview 'acme') -and @($preview.steps | Where-Object { $_.action -ceq 'write' -and $_.path -ceq "$aHome\CLAUDE.md" }).Count -eq 1) "$($r.Out) $($r.Err)"
+    $aBefore = Snap @($aHome, $aRoot)
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply', '-PlanHash', ('0' * 64))
+    Check 'accepted: a wrong plan hash refuses, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: the plan changed' -and (Snap @($aHome, $aRoot)) -eq $aBefore) "$($r.Out) $($r.Err)"
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply', '-PlanHash', $preview.planHash)
+    Check 'accepted: the previewed hash applies the accepted rules' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\CLAUDE.md") -match 'Accepted again\.') "$($r.Out) $($r.Err)"
+    [IO.File]::WriteAllText($livePersonal, "# Personal`n`nNo commits.`n")
+    Write-Registry @($acme, $widget)
 
     # no raw filesystem call outside the scoped helpers
     $raw = '\b(Test-Path|Get-ChildItem|Get-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Set-Content|Add-Content|Out-File)\b|\[IO\.(File|Directory)\]'

@@ -34,6 +34,7 @@ if ($Json) { function Write-Host { [Console]::Error.WriteLine("$args") } }
 try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Write-DsrErr $_.Exception.Message; exit 1 }
 
 $refusal = Get-DsrPinRunRefusal $reg $Scope $PSScriptRoot; if ($refusal) { Write-DsrErr $refusal; exit 1 }
+$null = Enter-DsrPinRun $reg $Scope $PSScriptRoot
 $entry = Find-DsrEntry $reg $Key
 if (-not $entry -or $entry.Kind -eq 'firm') {
     Write-DsrErr "No client or product '$Key' in $($reg.Path). Add it first, for example:"

@@ -24,8 +24,11 @@
 # root that lacks one. Close Claude Code sessions in a home before applying to it.
 #
 # An enterprise home with <home>\dossier-gui\trusted.json is pinned: all and -Scope <key> skip it, writing
-# and reading nothing there, and exit 2, unless Sync runs from <home>\dossier-gui\bin. A pinned run refuses
-# (exit 1) when the home has no accepted\ folder.
+# and reading nothing there, and exit 2, unless Sync runs from <home>\dossier-gui\bin. A pinned run reads
+# the agent files, personal rules and shared skills from <home>\dossier-gui\accepted\, never the roster or
+# ~/.claude, and refuses (exit 1, nothing written) when accepted\ lacks one it needs. Just before writing it
+# hashes the registry (as parsed at start), the product listing and the product repo heads and refuses on any
+# difference from trusted.json's "inputs".
 #
 # Inside a Claude session (Test-DsrInsideClaude) nothing is written into an enterprise-seat
 # entry's home or root: those steps print as skipped, and Sync exits 2. Run it from your own
@@ -61,10 +64,14 @@ $script:todo = @()
 $templates = Join-Path (Split-Path $PSScriptRoot -Parent) 'templates'
 $script:inside = Test-DsrInsideClaude
 $script:pinnedKeys = @()
-foreach ($e in $scopeEntries) {
-    if ((Test-DsrPinned $e) -and (Test-DsrPinnedCopy $e $PSScriptRoot) -and -not (Test-DsrScoped (Join-Path (Get-DsrPinDir $e) 'accepted') Container)) {
-        Write-DsrErr "Refused: '$($e.Key)' has trusted.json but no accepted\ folder in $(Get-DsrPinDir $e). Nothing was written."; exit 1
+$script:pinRun = Enter-DsrPinRun $reg $Scope $PSScriptRoot
+if ($script:pinRun) {
+    $script:defer = $true
+    if (-not (Test-DsrScoped (Get-DsrAcceptedDir $script:pinRun) Container)) {
+        Write-DsrErr "Refused: '$($script:pinRun.Key)' has trusted.json but no accepted\ folder in $(Get-DsrPinDir $script:pinRun). Nothing was written."; exit 1
     }
+    $missing = @(Get-DsrAcceptedMissing $reg $script:pinRun)
+    if ($missing.Count) { Write-DsrErr "Refused: accepted\ in $(Get-DsrPinDir $script:pinRun) lacks $($missing -join ', '). Nothing was written; accept the inputs in the enterprise pane."; exit 1 }
 }
 
 function Skip([string] $Action, [string] $Path, [string] $Reason) {
@@ -145,6 +152,7 @@ function Sync-Agents($Entry) {
     if (Test-DsrSharesFirmAgents $Entry) { Sync-AgentsLink $Entry; return }
     $dir = Join-Path $Entry.Home 'agents'
     $want = @(Get-DsrEntryAgents $reg $Entry)
+    if ($script:pinRun) { foreach ($a in $want) { $a.Source = Join-Path (Get-DsrAcceptedDir $Entry) "agents\$($a.Name).md" } }
     $keep = @()
     foreach ($a in $want) {
         $dst = Join-Path $dir "$($a.Name).md"
@@ -292,8 +300,9 @@ function Sync-Settings($Entry) {
 function Sync-HomeClaudeMd($Entry) {
     if (-not $reg.PersonalRules) { return }
     $file = Join-Path $Entry.Home 'CLAUDE.md'
-    if (-not (Test-DsrScoped $reg.PersonalRules)) { Skip 'write' $file "personal rules file $($reg.PersonalRules) doesn't exist"; Write-Host "  warn  personal rules file $($reg.PersonalRules) doesn't exist; home CLAUDE.md files left alone"; return }
-    $want = $script:DsrManagedMarker + "`n<!-- source: $($reg.PersonalRules) - edit that, then run Sync-Dossier -->`n`n" + (Read-DsrScoped $reg.PersonalRules)
+    $rules = if ($script:pinRun) { Join-Path (Get-DsrAcceptedDir $Entry) 'personal.md' } else { $reg.PersonalRules }
+    if (-not (Test-DsrScoped $rules)) { Skip 'write' $file "personal rules file $rules doesn't exist"; Write-Host "  warn  personal rules file $rules doesn't exist; home CLAUDE.md files left alone"; return }
+    $want = $script:DsrManagedMarker + "`n<!-- source: $(if ($script:pinRun) { "$rules - changes come in when they are accepted in the enterprise pane" } else { "$($reg.PersonalRules) - edit that, then run Sync-Dossier" }) -->`n`n" + (Read-DsrScoped $rules)
     if (Test-DsrScoped $file) {
         $cur = (Read-DsrScoped $file)
         if ($cur -eq $want) { return }
@@ -304,17 +313,33 @@ function Sync-HomeClaudeMd($Entry) {
 
 function Sync-SharedSkills($Entry) {
     if ($Entry.Kind -eq 'firm') { return }
-    $src = Join-Path (Get-DsrDefaultHome) 'skills'
+    $live = Join-Path (Get-DsrDefaultHome) 'skills'
+    $src = if ($script:pinRun) { Join-Path (Get-DsrAcceptedDir $Entry) 'skills' } else { $live }
     $dst = Join-Path $Entry.Home 'skills'
     foreach ($name in $reg.SharedSkills) {
         $s = Join-Path $src $name; $d = Join-Path $dst $name
         if (-not (Test-DsrScoped $s)) { Skip 'link' $d "shared skill source $s doesn't exist"; Write-Host "  warn  shared skill $s doesn't exist"; continue }
-        if (-not (Test-DsrScoped $d)) { Step "link $d -> $s" { New-DsrScopedDir $dst; New-DsrScopedJunction $d $s } $d -Content $s }
+        if ($script:pinRun) {
+            $i = Get-DsrScopedItem $d
+            if ($i -and -not $i.LinkType -and -not (Test-DsrScoped (Join-Path $d $script:DsrSkillMarker) Leaf)) { Skip 'copy' $d 'not written by dossier'; Write-Host "  skip  $d was not written by dossier; move it away, then run Sync again"; continue }
+            $want = Get-DsrScopedTreeHash $s
+            if ($i -and -not $i.LinkType -and (Get-DsrScopedTreeHash $d) -ceq $want) { continue }
+            Step "copy $s -> $d" {
+                if ($i -and $i.LinkType) { Remove-DsrScoped $d -Link } elseif ($i) { Remove-DsrScoped $d -Recurse }
+                New-DsrScopedDir $dst; Copy-DsrScopedTree $s $d
+            } $d -Content $want
+        }
+        elseif (-not (Test-DsrScoped $d)) { Step "link $d -> $s" { New-DsrScopedDir $dst; New-DsrScopedJunction $d $s } $d -Content $s }
     }
     if (Test-DsrScoped $dst) {
         foreach ($i in @(Get-DsrScopedChildren $dst)) {
-            if ($i.LinkType -and $i.Name -notin $reg.SharedSkills -and (Test-DsrUnder ([string]@($i.Target)[0]) $src)) {
+            if ($i.Name -in $reg.SharedSkills) { continue }
+            if ($i.LinkType) {
+                $t = [string]@($i.Target)[0]
+                if (-not ((Test-DsrUnder $t $src) -or ($script:pinRun -and (Test-DsrUnder $t $live)))) { continue }
                 Step "unlink $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Link } $i.FullName
+            } elseif ($script:pinRun -and $i.PSIsContainer -and (Test-DsrScoped (Join-Path $i.FullName $script:DsrSkillMarker) Leaf)) {
+                Step "remove $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Recurse } $i.FullName
             }
         }
     }
@@ -411,9 +436,15 @@ function Invoke-Plan {
 }
 
 Invoke-Plan
+if ($script:pinRun) {
+    try { $stale = @(Get-DsrTrustMismatch $reg $script:pinRun) } catch { $stale = @("Refused: trusted.json could not be checked: $($_.Exception.Message)") }
+    if ($stale.Count) { foreach ($l in $stale) { Write-DsrErr $l }; Write-DsrErr 'Nothing was written; accept the change in the enterprise pane, then run Sync again.'; exit 1 }
+}
 if ($PlanHash) {
     $now = Get-DsrPlanHash (@($script:steps) + @($ExtraSteps))
     if ($now -ine $PlanHash) { Write-DsrErr "Refused: the plan changed since it was previewed (hash $now, expected $PlanHash). Nothing was written; preview again."; exit 1 }
+}
+if ($script:defer -and $Apply) {
     if ($env:DOSSIER_TEST_INJECT_AFTER_CHECK -and $reg.PersonalRules -and $env:DOSSIER_TEST_INJECT_AFTER_CHECK -ceq $reg.PersonalRules) { Write-DsrScoped $reg.PersonalRules ((Read-DsrScoped $reg.PersonalRules) + "Injected.`n") -NoBackup }
     foreach ($t in $script:todo) {
         try { $null = $t.Do.InvokeWithContext($null, $t.Vars) } catch { Write-DsrErr "Failed: $($t.What): $($_.Exception.InnerException?.Message ?? $_.Exception.Message)"; exit 1 }

@@ -4,7 +4,8 @@
 #
 # -Scope limits what the run reads, as in Sync-Dossier: firm checks every entry that isn't an
 # enterprise seat and only looks at an enterprise entry's text (its registry paths, and the folders
-# above its root); an entry key checks that entry alone.
+# above its root); an entry key checks that entry alone. all skips a pinned enterprise home (one line,
+# nothing under it read); run from its pinned copy with its key to check it.
 #
 # -Json prints {scope, findings:[{level, entry, message}]} as the only stdout: one finding for each
 # line the text output prints (level ok, WARN or FAIL), entry null when it isn't about one entry.
@@ -40,11 +41,19 @@ function Write-Findings { if ($Json) { [ordered]@{ scope = $Scope; findings = @(
 
 try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; Write-Findings; exit 1 }
 $refusal = Get-DsrPinRunRefusal $reg $Scope $PSScriptRoot; if ($refusal) { Report 'FAIL' $refusal; Write-Findings; exit 1 }
+$pinRun = Enter-DsrPinRun $reg $Scope $PSScriptRoot
 Report 'ok' "registry $($reg.Path): $($reg.Entries.Count) entries$(if ($Scope -ine 'all') { ", scope $Scope" })"
 $homes = @($reg.Entries | ForEach-Object Home)
 $scopeKeys = @($scopeEntries | ForEach-Object Key)
 $outside = @($reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -cnotin $scopeKeys })
 foreach ($o in $outside) { Report 'ok' "[$($o.Key)] managed in its own pane; not in scope '$Scope'" }
+if ($Scope -ieq 'all') {
+    $pinned = @($scopeEntries | Where-Object { Test-DsrPinned $_ })
+    foreach ($p in @($pinned | Where-Object { Test-DsrPinBinLinked $_ })) { Report 'FAIL' "[$($p.Key)] pinned, but $(Get-DsrPinDir $p) or its bin is a link; the pinned copy must be a real folder" }
+    foreach ($p in @($pinned | Where-Object { -not (Test-DsrPinBinLinked $_) })) { Report 'ok' "[$($p.Key)] pinned: managed by its pinned copy, not checked here; run Test from $(Join-Path (Get-DsrPinDir $p) 'bin') with -Scope $($p.Key) or use the enterprise pane" }
+    $scopeEntries = @($scopeEntries | Where-Object { $_.Key -cnotin @($pinned | ForEach-Object Key) })
+    $scopeKeys = @($scopeEntries | ForEach-Object Key)
+}
 $wide = $Scope -ieq 'all' -or $Scope -ieq 'firm'
 $checked = @(@($scopeEntries) + @(if ($Scope -ieq 'firm') { $outside }))
 
@@ -104,6 +113,7 @@ foreach ($e in $scopeEntries) {
         $agents = @($agents | Where-Object Role -eq 'lead')
     }
     foreach ($a in @($agents | Where-Object { -not (Test-DsrSharesFirmAgents $e) })) {
+        if ($pinRun -and $e.Key -ceq $pinRun.Key) { $a.Source = Join-Path (Get-DsrAcceptedDir $e) "agents\$($a.Name).md" }
         if (-not (Test-DsrScoped $a.Source)) { Report 'WARN' "$tag agent '$($a.Name)' ($($a.Role)) has no file at $($a.Source)"; continue }
         $fm = Get-DsrAgentFrontmatter ((Read-DsrScoped $a.Source))
         if ($fm['name'] -cne $a.Name) { Report 'WARN' "$tag $($a.Source) says name: '$($fm['name'])', not '$($a.Name)'"; continue }
