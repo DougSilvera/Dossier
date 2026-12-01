@@ -11,9 +11,10 @@ function Check([string] $Name, [bool] $Ok, [string] $Detail = '') {
     if ($Ok) { $script:pass++ } else { $script:fail++; Write-Host "FAIL $Name $Detail" -ForegroundColor Red }
 }
 
-$saveVars = 'USERPROFILE', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_CHILD_SESSION', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH'
+$sessionVars = 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_SSE_PORT', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN'
+$saveVars = @('USERPROFILE', 'CLAUDE_CODE_OAUTH_TOKEN') + $sessionVars + @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_GIT_BASH_PATH', 'DOSSIER_CONFIG', 'DOSSIER_NO_ANCESTOR_WALK', 'CLAUDE_BIN', 'PATH')
 $saved = @{}; foreach ($v in $saveVars) { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
-foreach ($v in 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL') { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
+foreach ($v in $sessionVars + @('CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL')) { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
 $env:DOSSIER_NO_ANCESTOR_WALK = '1'   # the kit may itself run under a Claude session
 $tmp = Join-Path ($ScratchRoot ? $ScratchRoot : [IO.Path]::GetTempPath()) ("dossier-test-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -352,11 +353,17 @@ try {
     $stub = "$tmp\claude-stub.ps1"
     [IO.File]::WriteAllText($stub, '"dir=$env:CLAUDE_CONFIG_DIR|child=$env:CLAUDE_CODE_CHILD_SESSION|gb=$env:CLAUDE_CODE_GIT_BASH_PATH|cwd=$((Get-Location).ProviderPath)|args=$($args -join '','')" | Set-Content "$env:USERPROFILE\stub.out"; exit 7')
     $env:CLAUDE_BIN = $stub
-    $env:CLAUDE_CODE_CHILD_SESSION = '1'
     $env:CLAUDE_CODE_GIT_BASH_PATH = 'D:\git\bin\bash.exe'
     function Stub { if (Test-Path "$tmp\stub.out") { return (Get-Content "$tmp\stub.out" -Raw).Trim() } return '' }
     function Clear-Stub { Remove-Item "$tmp\stub.out" -ErrorAction SilentlyContinue }
 
+    $env:CLAUDE_CODE_CHILD_SESSION = '1'
+    Run 'Invoke-Dossier.ps1' @('-p', 'hi') "$ws\clients\widgetco" | Out-Null
+    Check 'cc scrubs session variables before starting a no-seat home' ((Stub) -like "dir=$tmp\.claude-homes\widgetco|child=|*args=-p,hi") (Stub)
+    Clear-Stub
+    $r = Run 'Invoke-Dossier.ps1' @('-p', 'hi') "$ws\clients\acme"
+    Check 'cc refuses an enterprise home when a session variable is set' ($r.Code -eq 1 -and $r.Err -match 'refused' -and -not (Test-Path "$tmp\stub.out"))
+    Remove-Item Env:\CLAUDE_CODE_CHILD_SESSION
     $r = Run 'Invoke-Dossier.ps1' @('-p', 'hi') "$ws\clients\acme"
     Check 'cc passes the exit code' ($r.Code -eq 7) $r.Err
     Check 'cc in enterprise root uses its home' ((Stub) -like "dir=$tmp\.claude-homes\acme|child=|*args=-p,hi") (Stub)
@@ -460,7 +467,7 @@ try {
         Check 'bash: relative source then cd still finds the launcher' ($r.Code -eq 7 -and (Stub) -like "dir=$tmp\.claude-homes\widgetco|*") "$($r.Err) $(Stub)"
     } else { Check 'bash: Git Bash found' $false }
     $env:PATH = $saved['PATH']
-    Remove-Item Env:\CLAUDE_CODE_CHILD_SESSION, Env:\CLAUDE_BIN, Env:\CLAUDE_CODE_GIT_BASH_PATH
+    Remove-Item Env:\CLAUDE_BIN, Env:\CLAUDE_CODE_GIT_BASH_PATH
 
     # --- guard
     function Guard([string] $Cwd, [string] $ConfigDir) {
@@ -1489,6 +1496,14 @@ try {
     $env:CLAUDECODE = '1'
     Check 'inside claude: CLAUDECODE still counts' (Test-DsrInsideClaude)
     Remove-Item Env:\CLAUDECODE
+    foreach ($v in $sessionVars) {
+        Set-Item "Env:\$v" '1'
+        Check "inside claude: $v alone counts" (Test-DsrInsideClaude)
+        Remove-Item "Env:\$v"
+    }
+    $env:CLAUDE_CODE_OAUTH_TOKEN = 'x'
+    Check 'inside claude: CLAUDE_CODE_OAUTH_TOKEN alone does not count' (-not (Test-DsrInsideClaude))
+    Remove-Item Env:\CLAUDE_CODE_OAUTH_TOKEN
     $probe = "$tmp\inside-probe.ps1"
     [IO.File]::WriteAllText($probe, ". '$win\Dossier.Common.ps1'; [Console]::Out.Write((Test-DsrInsideClaude))")
     $fakes = @{ 'claude.exe' = "$tmp\fake1\claude.exe"; 'claude-code package' = "$tmp\fake2\node_modules\@anthropic-ai\claude-code\host.exe"; 'agent sdk package' = "$tmp\fake3\node_modules\@anthropic-ai\claude-agent-sdk-win32\host.exe"; 'other image' = "$tmp\fake4\mytool.exe" }
@@ -1597,11 +1612,39 @@ try {
     Check 'import firm scope in a session exits 0 without skips' ($r.Code -eq 0 -and $r.Out -notmatch 'skip\s+write') "$($r.Out) $($r.Err)"
     Remove-Item Env:\CLAUDECODE
 
+    # every session variable alone keeps enterprise steps out; the user's own OAuth token does not
+    foreach ($v in $sessionVars) {
+        Set-Item "Env:\$v" '1'
+        $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+        Check "sync: $v alone skips enterprise steps, exit 2, nothing written" ($r.Code -eq 2 -and $r.Out -match 'skip' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+        $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme', '-Apply')
+        Check "import: $v alone refuses an enterprise key" ($r.Code -eq 1 -and $r.Err -match 'Claude session' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+        Remove-Item "Env:\$v"
+    }
+    $env:CLAUDE_CODE_OAUTH_TOKEN = 'x'
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme')
+    Check 'import: CLAUDE_CODE_OAUTH_TOKEN alone is not a session' ($r.Err -notmatch 'Claude session' -and $r.Err -match 'no repos') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'sync: CLAUDE_CODE_OAUTH_TOKEN alone writes enterprise steps' ($r.Code -eq 0 -and $r.Out -notmatch 'skip' -and (Get-Content -Raw "$tmp\.claude-homes\acme\CLAUDE.md") -match 'Scoped\.') "$($r.Out) $($r.Err)"
+    Remove-Item Env:\CLAUDE_CODE_OAUTH_TOKEN
+
+    # only firm and all runs write the hub table
+    $hubFile = "$ws\hub\CLAUDE.md"
+    [IO.File]::WriteAllText($hubFile, ([IO.File]::ReadAllText($hubFile).Replace('| WidgetCo |', '| Stale |')))
+    $hubHash = (Get-FileHash $hubFile).Hash
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco', '-Apply')
+    Check 'single no-seat key run leaves the hub file byte-identical and says so' ($r.Code -eq 0 -and (Get-FileHash $hubFile).Hash -eq $hubHash -and $r.Out -match 'engagement table not written under scope ''widgetco''') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply')
+    Check 'firm scope rewrites the hub table' ($r.Code -eq 0 -and (Get-FileHash $hubFile).Hash -ne $hubHash -and (Get-Content -Raw $hubFile) -match '\| WidgetCo \|') "$($r.Out) $($r.Err)"
+    [IO.File]::WriteAllText($hubFile, ([IO.File]::ReadAllText($hubFile).Replace('| WidgetCo |', '| Stale |')))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'all scope rewrites the hub table' ($r.Code -eq 0 -and (Get-Content -Raw $hubFile) -match '\| WidgetCo \|') "$($r.Out) $($r.Err)"
+
     # -Scope <key>: that entry and nothing else
     $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme')
-    Check 'scope acme from a terminal: only acme, no hub table' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Out -notmatch '\[widgetco\]|\[firm\]|\[hub\]') "$($r.Out) $($r.Err)"
+    Check 'scope acme from a terminal: only acme, no hub table' ($r.Code -eq 0 -and $r.Out -match '\[acme\] home' -and $r.Out -notmatch '\[widgetco\]|\[firm\]' -and $r.Out -match '\[hub\] engagement table not written under scope ''acme''') "$($r.Out) $($r.Err)"
     $r = Run 'Sync-Dossier.ps1' @('-Scope', 'widgetco')
-    Check 'scope of a no-seat key: that entry and the hub table, acme left alone' ($r.Code -eq 0 -and $r.Out -match '\[widgetco\] home' -and $r.Out -match '\[hub\]' -and $r.Out -notmatch '\[acme\] home|\[firm\] home') "$($r.Out) $($r.Err)"
+    Check 'scope of a no-seat key: that entry only, acme left alone, hub table not written' ($r.Code -eq 0 -and $r.Out -match '\[widgetco\] home' -and $r.Out -match '\[hub\] engagement table not written' -and $r.Out -notmatch '\[acme\] home|\[firm\] home') "$($r.Out) $($r.Err)"
     $r = Run 'Sync-Dossier.ps1' @('-Scope', 'nope')
     Check 'sync rejects an unknown scope' ($r.Code -eq 1 -and $r.Err -match "unknown scope 'nope'") $r.Err
     $r = Run 'Test-Dossier.ps1' @('-Scope', 'nope')
@@ -1614,7 +1657,12 @@ try {
     # import: its own scope's Sync, the key must be inside it
     Write-Registry @($acme, $wsRepo) -Products @($core)
     $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'firm')
-    Check 'import refuses an enterprise key outside enterprise scope' ($r.Code -eq 1 -and $r.Err -match 'not in scope') "$($r.Out) $($r.Err)"
+    $before = Snap @($aHome, $aRoot)
+    Check 'import refuses an enterprise key under firm' ($r.Code -eq 1 -and $r.Err -match 'Rerun with -Scope acme' -and $r.Out -eq '') "$($r.Out) $($r.Err)"
+    foreach ($s in @(@(), @('-Scope', 'all'), @('-Scope', 'widgetco'))) {
+        $r = Run 'Import-Dossier.ps1' (@('-Key', 'acme', '-Apply') + $s)
+        Check "import refuses an enterprise key, nothing written ($($s -join ' '))" ($r.Code -eq 1 -and $r.Err -match 'Rerun with -Scope acme' -and $r.Out -eq '' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    }
     $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'acme')
     Check 'import refuses a key outside the scope given' ($r.Code -eq 1 -and $r.Err -match 'not in scope') "$($r.Out) $($r.Err)"
     $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'widgetco')

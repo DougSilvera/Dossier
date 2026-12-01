@@ -12,7 +12,7 @@
 #
 # -Scope (all by default, firm, or an entry key) is passed to the Sync and the doctor it runs, so
 # only that scope's entries are synced, and the key must be inside it. An enterprise key is
-# refused under firm or another entry's scope. After cloning into a
+# imported only with -Scope set to that key. After cloning into a
 # product that clients read, rerun Sync-Dossier -Apply: the clientRead deny rules are listed
 # from disk, and until then the new folders are denied wholesale.
 
@@ -29,8 +29,12 @@ if (-not $entry -or $entry.Kind -eq 'firm') {
     Write-DsrErr '  "products": [{ "key": "<key>", "name": "<name>", "root": "~/workspace/products/<key>", "clientRead": [], "enterpriseRead": false, "repos": [{ "remote": "<ssh url>" }] }]'
     exit 1
 }
+if ($entry.Seat -eq 'enterprise' -and $Scope -cne $entry.Key) {
+    Write-DsrErr "Refused: '$($entry.Key)' is an enterprise seat, imported only in its own scope. Rerun with -Scope $($entry.Key), from your own terminal."
+    exit 1
+}
 if ($entry.Key -cnotin @($scopeEntries | ForEach-Object Key)) {
-    Write-DsrErr "Refused: '$($entry.Key)' is not in scope '$Scope'.$(if ($entry.Seat -eq 'enterprise') { " An enterprise entry is imported only with -Scope $($entry.Key) (or the default all), from your own terminal." })"
+    Write-DsrErr "Refused: '$($entry.Key)' is not in scope '$Scope'."
     exit 1
 }
 $root = $entry.Roots[0]; $repos = $entry.Repos

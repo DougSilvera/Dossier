@@ -36,6 +36,10 @@ At session start, `dossier-guard` stays silent when the home matches the folder.
 5. Log in to each client home: `cc -a <key>`, then `/login` as the account the registry expects.
 6. Check: `pwsh -NoProfile -File windows\Test-Dossier.ps1` should print `No FAIL.`
 
+`Sync-Dossier`, `Test-Dossier` and `Import-Dossier` take `-Scope`: `all` (the default), `firm` (every entry that isn't an enterprise seat, plus the hub), or one entry's key. A run reads and writes nothing outside its scope, so `-Scope firm` never touches an enterprise client's home or root. Only `all` and `firm` runs rewrite the hub's engagement table. `Import-Dossier` takes an enterprise client only as `-Scope <key>`, from your own terminal.
+
+A terminal with `CLAUDE_CONFIG_DIR` (or another Claude session variable, such as `CLAUDE_CODE_SESSION_ID`) set counts as inside Claude, so Sync skips enterprise steps there and `cc` refuses some launches. Clear the variable, or open a fresh terminal. `CLAUDE_CODE_OAUTH_TOKEN` doesn't count.
+
 Fill in each client's rules in `~/workspace/clients/<client>/CLAUDE.md`, which Sync creates as a stub.
 
 ## Changing things

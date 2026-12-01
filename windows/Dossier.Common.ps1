@@ -12,9 +12,9 @@ $script:DsrRoles = @('lead', 'builder', 'reviewer', 'researcher', 'writer', 'des
 # user's own configuration and must reach the child untouched.
 $script:DsrSessionVars = '^(CLAUDECODE|CLAUDE_CONFIG_DIR|CLAUDE_PID|CLAUDE_CODE_(CHILD_SESSION|ENTRYPOINT|SESSION_ID|SESSION_ATTENDED|SSE_PORT|MESSAGING_SOCKET|MESSAGING_TOKEN|OAUTH_TOKEN))$'
 
-# Inside a Claude Code session: CLAUDECODE or CLAUDE_CONFIG_DIR is set, or a process up the
-# parent chain is Claude Code. A process started outside the session (Explorer, Task Scheduler)
-# on its behalf, with both cleared, isn't seen.
+# Inside a Claude Code session: a session variable is set, or a process up the parent chain is
+# Claude Code. A process started outside the session (Explorer, Task Scheduler) on its behalf,
+# with the variables cleared, isn't seen.
 # DOSSIER_NO_ANCESTOR_WALK skips the parent walk; the test kit sets it, because the kit itself
 # may run under a Claude session.
 function Test-DsrClaudeImage($Proc) {
@@ -40,7 +40,10 @@ function Test-DsrClaudeAncestor {
 }
 
 function Test-DsrInsideClaude {
-    if ($env:CLAUDECODE -or $env:CLAUDE_CONFIG_DIR) { return $true }
+    # CLAUDE_CODE_OAUTH_TOKEN is the one session variable users set themselves (long-lived logins).
+    foreach ($v in @(Get-ChildItem Env:)) {
+        if ($v.Value -and $v.Name -match $script:DsrSessionVars -and $v.Name -ne 'CLAUDE_CODE_OAUTH_TOKEN') { return $true }
+    }
     return (Test-DsrClaudeAncestor)
 }
 

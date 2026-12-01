@@ -29,7 +29,8 @@
 #
 # -Scope picks what a run may touch: all (the default), firm (every entry that isn't an
 # enterprise seat, plus the hub table; enterprise entries are listed, never read), or one entry's
-# key. A run never reads, lists or writes a path outside its scope.
+# key. Only all and firm write the hub's engagement table. A run never reads, lists or writes a
+# path outside its scope.
 
 param([switch] $Apply, [string] $Scope = 'all')
 $ErrorActionPreference = 'Stop'
@@ -351,9 +352,11 @@ foreach ($e in $scopeEntries) {
     }
 }
 $script:blocked = $false
-if (-not ($scopeEntries.Count -eq 1 -and $scopeEntries[0].Seat -eq 'enterprise')) {
+if ($Scope -ieq 'all' -or $Scope -ieq 'firm') {
     Write-Host '[hub]'
     Sync-HubClaudeMd
+} else {
+    Write-Host "[hub] engagement table not written under scope '$Scope'; run Sync-Dossier (all) or -Scope firm"
 }
 
 if ($script:changes -eq 0 -and -not $script:skipped.Count) { Write-Host 'In sync.' }
