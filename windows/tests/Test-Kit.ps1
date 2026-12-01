@@ -1161,7 +1161,7 @@ try {
     [IO.File]::AppendAllText("$tmp\.dossier\personal.md", "No force pushes.`n")
     $acmeBefore = Snap $acmeDirs
     $r = Run 'Import-Dossier.ps1' @('-Key', 'base')
-    Check 'import of a no-seat entry goes on when Sync skips an enterprise home' ($r.Code -eq 0 -and $r.Out -match 'skip\s+write .*acme\\CLAUDE\.md' -and $r.Out -match 'already cloned' -and (Snap $acmeDirs) -eq $acmeBefore) "$($r.Out) $($r.Err)"
+    Check 'import of a no-seat entry goes on when Sync skips an enterprise home' ($r.Code -eq 2 -and $r.Out -match 'skip\s+write .*acme\\CLAUDE\.md' -and $r.Out -match 'already cloned' -and (Snap $acmeDirs) -eq $acmeBefore) "$($r.Out) $($r.Err)"
     $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Apply')
     Check 'import refuses an enterprise client from a session' ($r.Code -eq 1 -and $r.Err -match 'Refused' -and -not (Test-Path "$ws\clients\acme\src") -and (Snap $acmeDirs) -eq $acmeBefore)
     Remove-Item Env:\CLAUDECODE
@@ -1910,6 +1910,158 @@ try {
     $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
     Check 'scope firm: doctor reports the junction as a link into another home' ($r.Out -match 'links into another home' -and (Snap @($aHome, $aRoot)) -eq $before) $r.Out
     [IO.Directory]::Delete($wLink)
+
+    # --- a pinned enterprise home: skipped from anywhere but its pinned copy, Edit-only denies on its own pin files
+    Write-Registry @($acme, $widget)
+    $pinDir = "$aHome\dossier-gui"; $pinBin = "$pinDir\bin"; $wHome = "$tmp\.claude-homes\widgetco"
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nBase.`n")
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'pin: unpinned baseline sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $ed = @((Rule "$pinBin"), (Rule "$pinDir\trusted.json" -File), (Rule "$pinDir\accepted")) | ForEach-Object { $_.Replace('Read(', 'Edit(') }
+    $deny = @((Read-Json "$aHome\settings.json").permissions.deny)
+    Check 'pin: Edit-only denies on bin, trusted.json and accepted are in an unpinned enterprise home' (@($ed | Where-Object { $_ -notin $deny }).Count -eq 0 -and @($ed | Where-Object { $_.Replace('Edit(', 'Read(') -in $deny }).Count -eq 0) ($deny -join ' ')
+    Check 'pin: other homes get no pin denies' (@((Read-Json "$wHome\settings.json").permissions.deny | Where-Object { $_ -like '*dossier-gui*' }).Count -eq 0)
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'pin: unpinned doctor does not report a pin' ($r.Out -notmatch 'pinned' -and $r.Out -match 'ok\s+\[acme\] deny rules in place') $r.Out
+    $dFile = "$aHome\settings.json"; $good = [IO.File]::ReadAllText($dFile)
+    [IO.File]::WriteAllText($dFile, $good.Replace($ed[1], 'Edit(//x/none)'))
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'pin: doctor fails when a pin deny is missing' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[acme\] missing deny rules: .*trusted\.json') $r.Out
+    [IO.File]::WriteAllText($dFile, $good)
+
+    New-Item -ItemType Directory -Path $pinDir -Force | Out-Null
+    [IO.File]::WriteAllText("$pinDir\trusted.json", '{"fixture":true}')
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPinned one.`n")
+    $before = Snap @($aHome, $aRoot)
+    $hookBefore = (Read-Json "$aHome\settings.json").hooks.SessionStart[0].hooks[0].command
+
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'pin: all from the repo skips a pinned home, exit 2, nothing written there' ($r.Code -eq 2 -and $r.Out -match 'skip\s+\S*\.claude-homes\\acme \(managed by its pinned copy; run Sync from \S*dossier-gui\\bin or the enterprise pane\)' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    Check 'pin: all from the repo still syncs the other homes' ((Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned one\.')
+    Check 'pin: acme hook command and trusted.json unchanged' ((Read-Json "$aHome\settings.json").hooks.SessionStart[0].hooks[0].command -ceq $hookBefore -and [IO.File]::ReadAllText("$pinDir\trusted.json") -ceq '{"fixture":true}')
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'pin: -Scope acme from the repo skips, exit 2, nothing written' ($r.Code -eq 2 -and $r.Out -match 'managed by its pinned copy' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Json')
+    $j = J $r
+    Check 'pin: -Json lists the skipped home and no steps for it' ($r.Code -eq 2 -and (PlanShape $j 'acme') -and @($j.steps).Count -eq 0 -and @($j.skipped).Count -eq 1 -and $j.skipped[0].entry -ceq 'acme' -and $j.skipped[0].reason -ceq 'managed by its pinned copy') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply')
+    Check 'pin: firm scope is unchanged, exit 0' ($r.Code -eq 0 -and $r.Out -notmatch 'pinned' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'acme', '-Scope', 'acme', '-Apply')
+    Check 'pin: import of a pinned home from the repo refuses, exit 2, nothing written' ($r.Code -eq 2 -and $r.Err -match 'Refused.*pinned copy' -and $r.Out -eq '' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'pin: firm doctor reads nothing under the pinned home' ($r.Out -notmatch 'pinned' -and (Snap @($aHome, $aRoot)) -eq $before) $r.Out
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'pin: doctor fails a pinned home with no accepted folder' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[acme\] pinned .*accepted is missing') $r.Out
+
+    # the pinned copy: windows, roles, templates, skills under <home>\dossier-gui\bin
+    $repo = Split-Path $win -Parent
+    New-Item -ItemType Directory -Path "$pinBin\windows" -Force | Out-Null
+    Copy-Item "$win\*.ps1" "$pinBin\windows"
+    foreach ($d in 'roles', 'templates', 'skills') { Copy-Item "$repo\$d" "$pinBin\$d" -Recurse }
+    $before = Snap @($aHome, $aRoot)
+    foreach ($a in @(@('-Scope', 'acme', '-Apply'), @('-Scope', 'acme'))) {
+        $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$pinBin\windows\Sync-Dossier.ps1") + $a) $tmp
+        Check "pin: from the pinned copy with no accepted folder it refuses, exit 1, nothing written ($($a -join ' '))" ($r.Code -eq 1 -and $r.Err -match "Refused: 'acme' has trusted\.json but no accepted" -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned one\.') "$($r.Out) $($r.Err)"
+    }
+    New-Item -ItemType Directory -Path "$pinDir\accepted" | Out-Null
+    $r = RunExe 'pwsh' @('-NoProfile', '-File', "$pinBin\windows\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+    Check 'pin: from the pinned copy -Scope acme syncs the home' ($r.Code -eq 0 -and $r.Out -notmatch 'skip' -and (Get-Content -Raw "$aHome\CLAUDE.md") -match 'Pinned one\.') "$($r.Out) $($r.Err)"
+    $cmds = @((Read-Json "$aHome\settings.json").hooks.SessionStart.hooks | ForEach-Object { $_.command })
+    Check 'pin: the pinned run points acme''s guard hooks at the pinned copy' (@($cmds -like '*dossier-gui/bin/windows/dossier-guard.ps1*').Count -gt 0) ($cmds -join ' ')
+    Check 'pin: trusted.json untouched by the pinned run' ([IO.File]::ReadAllText("$pinDir\trusted.json") -ceq '{"fixture":true}')
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+    Check 'pin: doctor reports the home as pinned' ($r.Out -match 'ok\s+\[acme\] pinned: \S*dossier-gui\\trusted\.json' -and $r.Out -notmatch 'FAIL\s+\[') $r.Out
+
+    # the repo still can't unpin it
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPinned two.`n")
+    $before = Snap @($aHome, $aRoot)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'pin: all from the repo after a pinned run leaves hooks and files alone' ($r.Code -eq 2 -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned two\.') "$($r.Out) $($r.Err)"
+
+    # a repo run reads nothing under the pinned home: its files are ACL-denied, so a read fails the run
+    [IO.File]::WriteAllText("$aHome\.claude.json", '{}')
+    $me = "$env:USERDOMAIN\$env:USERNAME"; $denied = @()
+    $before = Snap @($aHome, $aRoot)
+    try {
+        $kids = @(Get-ChildItem -LiteralPath $aHome -Force | Where-Object Name -ne 'dossier-gui') + @(Get-ChildItem -LiteralPath $pinDir -Force) + @(Get-Item -LiteralPath $aRoot)
+        $denied += $aHome
+        foreach ($d in $kids) { & icacls $d.FullName /deny "${me}:$(if ($d.PSIsContainer) { '(OI)(CI)' })(RX)" | Out-Null; $denied += $d.FullName }
+        & icacls $aHome /deny "${me}:(RD)" | Out-Null
+        $probeDenied = $false; try { Get-ChildItem -LiteralPath $aHome -Force -ErrorAction Stop | Out-Null } catch { $probeDenied = $true }
+        $probeFile = $false; try { [IO.File]::ReadAllText("$aHome\settings.json") | Out-Null } catch { $probeFile = $true }
+        Check 'pin: the ACL deny really blocks reads of the pinned home and root' ($probeDenied -and $probeFile)
+        foreach ($a in @(@('-Apply'), @('-Scope', 'acme', '-Apply'), @('-Json'))) {
+            $r = Run 'Sync-Dossier.ps1' $a
+            Check "pin: a repo run reads nothing under the pinned home ($($a -join ' '))" ($r.Code -eq 2 -and $r.Err -notmatch 'denied|Unauthorized|Failed' -and $r.Out -notmatch "Next for 'acme'" -and $r.Out -match 'managed by its pinned copy') "$($r.Out) $($r.Err)"
+        }
+    } finally {
+        foreach ($f in $denied) { & icacls $f /remove:d $me | Out-Null }
+    }
+    Check 'pin: the pinned home is exactly as it was after the repo runs' ((Snap @($aHome, $aRoot)) -eq $before)
+
+    # a run from the pinned copy stays in its own scope
+    foreach ($c in @(@('Sync-Dossier.ps1', '-Apply'), @('Sync-Dossier.ps1', '-Scope', 'firm', '-Apply'), @('Test-Dossier.ps1'), @('Test-Dossier.ps1', '-Scope', 'firm'), @('Import-Dossier.ps1', '-Key', 'widgetco', '-Apply'))) {
+        $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$pinBin\windows\$($c[0])") + @($c | Select-Object -Skip 1)) $tmp
+        Check "pin: $($c -join ' ') from the pinned copy refuses, exit 1, nothing written" ($r.Code -eq 1 -and ($r.Out + $r.Err) -match "Refused: this is the pinned copy of 'acme'; run it with -Scope acme" -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned two\.') "$($r.Out) $($r.Err)"
+    }
+
+    # Import passes a skipped home's exit 2 through; its clone plan still runs
+    $withRepo = With $widget @{ repos = @(@{ remote = "$tmp\no-such-repo.git" }) }
+    Write-Registry @($acme, $withRepo)
+    $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco')
+    Check 'pin: import in scope all exits 2 when a pinned home was skipped, and still plans its clones' ($r.Code -eq 2 -and $r.Out -match 'plan\s+clone') "$($r.Out) $($r.Err)"
+    Write-Registry @($acme, $widget)
+
+    # the pinned copy must be a real folder: a link at bin never counts, and the doctor fails it
+    $realBin = "$tmp\realbin"
+    Move-Item $pinBin $realBin
+    New-Item -ItemType Junction -Path $pinBin -Target $realBin | Out-Null
+    try {
+        foreach ($c in @(@('Sync-Dossier.ps1', '-Scope', 'acme', '-Apply'), @('Test-Dossier.ps1', '-Scope', 'acme'), @('Import-Dossier.ps1', '-Key', 'acme', '-Scope', 'acme'))) {
+            $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$pinBin\windows\$($c[0])") + @($c | Select-Object -Skip 1)) $tmp
+            Check "pin: $($c -join ' ') from a linked bin refuses, exit 1" ($r.Code -eq 1 -and ($r.Out + $r.Err) -match 'Refused: .*is a link, and the pinned copy must be a real folder') "$($r.Out) $($r.Err)"
+        }
+        $r = RunExe 'pwsh' @('-NoProfile', '-File', "$realBin\windows\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+        Check 'pin: a run from the target of a linked bin is not the pinned copy, it skips, exit 2' ($r.Code -eq 2 -and $r.Out -match 'managed by its pinned copy') "$($r.Out) $($r.Err)"
+        $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
+        Check 'pin: doctor fails a pinned home whose bin is a link' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[acme\] pinned, but .* is a link') $r.Out
+    } finally {
+        [IO.Directory]::Delete($pinBin)
+        Move-Item $realBin $pinBin
+    }
+
+    # behind a junctioned ~/.claude-homes, the pinned copy run by its real path stays in its own scope
+    $realHomes = "$tmp\realhomes"
+    Move-Item "$tmp\.claude-homes" $realHomes
+    New-Item -ItemType Junction -Path "$tmp\.claude-homes" -Target $realHomes | Out-Null
+    try {
+        $realBinRun = "$realHomes\acme\dossier-gui\bin\windows"
+        $wBefore = Snap @($wHome, "$tmp\.claude")
+        foreach ($c in @(@('-Scope', 'firm', '-Apply'), @('-Scope', 'widgetco', '-Apply'), @('-Apply'), @('-Scope', 'firm'))) {
+            foreach ($n in 'Sync-Dossier.ps1', 'Import-Dossier.ps1', 'Test-Dossier.ps1') {
+                $a = if ($n -eq 'Import-Dossier.ps1') { @('-Key', 'widgetco') + $c } else { $c }
+                if ($n -eq 'Test-Dossier.ps1') { $a = @($a | Where-Object { $_ -ne '-Apply' }) }
+                $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$realBinRun\$n") + $a) $tmp
+                Check "pin: $n $($a -join ' ') from the pinned copy by its real path behind a junction refuses, exit 1, nothing written" ($r.Code -eq 1 -and ($r.Out + $r.Err) -match 'Refused|FAIL' -and (Snap @($wHome, "$tmp\.claude")) -eq $wBefore) "$($r.Out) $($r.Err)"
+            }
+        }
+        $r = RunExe 'pwsh' @('-NoProfile', '-File', "$realBinRun\Sync-Dossier.ps1", '-Scope', 'acme', '-Apply') $tmp
+        Check 'pin: -Scope acme from the pinned copy by its real path behind a junction still runs' ($r.Code -eq 0 -and (Snap @($wHome, "$tmp\.claude")) -eq $wBefore) "$($r.Out) $($r.Err)"
+    } finally {
+        [IO.Directory]::Delete("$tmp\.claude-homes")
+        Move-Item $realHomes "$tmp\.claude-homes"
+    }
+    $before = Snap @($aHome, $aRoot)
+
+    # -PlanHash with a skipped pinned home
+    [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nPinned three.`n")
+    $r = Run 'Sync-Dossier.ps1' @('-Json')
+    $preview = J $r
+    Check 'pin: all -Json preview has steps for other homes and the pinned skip' ($r.Code -eq 2 -and (PlanShape $preview 'all') -and @($preview.steps | Where-Object entry -ceq 'acme').Count -eq 0 -and @($preview.steps).Count -gt 0 -and @($preview.skipped | Where-Object entry -ceq 'acme').Count -eq 1) "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', ('0' * 64))
+    Check 'pin: a wrong plan hash still refuses, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: the plan changed' -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -notmatch 'Pinned three\.') "$($r.Out) $($r.Err)"
+    $r = RunInProc 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
+    Check 'pin: -Apply -PlanHash run in-process applies the other homes and skips the pinned one, exit 2' ($r.Code -eq 2 -and $r.Err -notmatch 'not recognized' -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned three\.' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
 
     # no raw filesystem call outside the scoped helpers
     $raw = '\b(Test-Path|Get-ChildItem|Get-Item|New-Item|Remove-Item|Copy-Item|Move-Item|Set-Content|Add-Content|Out-File)\b|\[IO\.(File|Directory)\]'

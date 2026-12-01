@@ -39,6 +39,7 @@ function Report([string] $Level, [string] $Text) {
 function Write-Findings { if ($Json) { [ordered]@{ scope = $Scope; findings = @($script:findings) } | ConvertTo-Json -Depth 4 } }
 
 try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Report 'FAIL' "registry: $($_.Exception.Message)"; Write-Findings; exit 1 }
+$refusal = Get-DsrPinRunRefusal $reg $Scope $PSScriptRoot; if ($refusal) { Report 'FAIL' $refusal; Write-Findings; exit 1 }
 Report 'ok' "registry $($reg.Path): $($reg.Entries.Count) entries$(if ($Scope -ine 'all') { ", scope $Scope" })"
 $homes = @($reg.Entries | ForEach-Object Home)
 $scopeKeys = @($scopeEntries | ForEach-Object Key)
@@ -50,6 +51,12 @@ $checked = @(@($scopeEntries) + @(if ($Scope -ieq 'firm') { $outside }))
 foreach ($e in $scopeEntries) {
     $tag = "[$($e.Key)]"
     if (-not (Test-DsrScoped $e.Home)) { Report 'FAIL' "$tag home $($e.Home) doesn't exist (Sync-Dossier -Apply)"; continue }
+
+    if ((Test-DsrPinned $e) -and (Test-DsrPinBinLinked $e)) { Report 'FAIL' "$tag pinned, but $(Get-DsrPinDir $e) or its bin is a link; the pinned copy must be a real folder" }
+    elseif (Test-DsrPinned $e) {
+        if (Test-DsrScoped (Join-Path (Get-DsrPinDir $e) 'accepted') Container) { Report 'ok' "$tag pinned: $(Get-DsrPinDir $e)\trusted.json" }
+        else { Report 'FAIL' "$tag pinned (trusted.json) but $(Get-DsrPinDir $e)\accepted is missing; Sync refuses until it exists" }
+    }
 
     $id = Read-DsrIdentity $e.Home
     $match = Test-DsrIdentityMatches $e $id

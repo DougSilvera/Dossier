@@ -612,6 +612,39 @@ function Test-DsrScopedSamePath([string] $A, [string] $B) {
 
 function Test-DsrScoped([string] $Path,[string] $PathType = 'Any') { Assert-DsrInScope $Path; return (Test-Path -LiteralPath $Path -PathType $PathType) }
 
+# An enterprise home is pinned once <home>\dossier-gui\trusted.json exists. Call these only for an entry in scope.
+function Get-DsrPinDir($Entry) { return (Join-Path $Entry.Home 'dossier-gui') }
+
+function Test-DsrPinned($Entry) { return ($Entry.Seat -eq 'enterprise' -and (Test-DsrScoped (Join-Path (Get-DsrPinDir $Entry) 'trusted.json') Leaf)) }
+
+function Test-DsrPinBinLinked($Entry) {
+    foreach ($p in @((Get-DsrPinDir $Entry), (Join-Path (Get-DsrPinDir $Entry) 'bin'))) { if ((Get-DsrScopedItem $p).LinkType) { return $true } }
+    return $false
+}
+
+function Test-DsrPinnedCopy($Entry, [string] $ScriptRoot) { return ((Test-DsrUnder (Resolve-DsrRealPath $ScriptRoot) (Resolve-DsrRealPath (Join-Path (Get-DsrPinDir $Entry) 'bin'))) -and -not (Test-DsrPinBinLinked $Entry)) }
+
+# Refuses a run from an enterprise entry's dossier-gui\bin unless its scope is that key, or when the copy sits behind a link.
+# Path text only; the one read is the link status of that bin and its dossier-gui folder.
+function Get-DsrPinRunRefusal($Reg, [string] $Scope, [string] $ScriptRoot) {
+    $real = Resolve-DsrRealPath $ScriptRoot
+    foreach ($e in @($Reg.Entries | Where-Object Seat -eq 'enterprise')) {
+        $bin = Join-Path (Get-DsrPinDir $e) 'bin'
+        if (-not ((Test-DsrUnder $ScriptRoot $bin) -or (Test-DsrUnder $real $bin))) { continue }
+        foreach ($p in @((Get-DsrPinDir $e), $bin)) {
+            if ((Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue).LinkType) { return "Refused: $(Get-DsrPinDir $e) or its bin is a link, and the pinned copy must be a real folder. Nothing was written." }
+        }
+        if ($Scope -cne $e.Key) { return "Refused: this is the pinned copy of '$($e.Key)'; run it with -Scope $($e.Key). Nothing was written." }
+    }
+    foreach ($p in @($real, $ScriptRoot)) {
+        if ($p -notmatch '(?i)[\\/]dossier-gui[\\/]bin([\\/]|$)') { continue }
+        $own = @($Reg.Entries | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -ceq $Scope })
+        if (-not $own.Count -or -not (Test-DsrPinnedCopy $own[0] $ScriptRoot)) { return "Refused: this runs from a dossier-gui\bin folder that is not the pinned copy of '$Scope'. Nothing was written." }
+        break
+    }
+    return $null
+}
+
 function Read-DsrScoped([string] $Path) { Assert-DsrInScope $Path; return [IO.File]::ReadAllText($Path) }
 
 function Get-DsrScopedItem([string] $Path) { Assert-DsrInScope $Path; return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) }
@@ -683,8 +716,13 @@ function Get-DsrDeniedPaths($Reg, $Entry) {
     #   A client or product: every other client's and product's root and home, the hub, and the
     #   firm home and state file. A client reading a product (Test-DsrProductReadable) instead
     #   gets Edit denied on its root and Read denied on everything outside clientRead.
+    #   An enterprise client's own home: Edit-only on dossier-gui\bin, trusted.json and accepted\.
     $out = New-Object System.Collections.Generic.List[object]
     function Add([string] $Path, [bool] $IsFile = $false, [bool] $EditOnly = $false) { $out.Add(@{ Path = $Path; IsFile = $IsFile; EditOnly = $EditOnly }) }
+    if ($Entry.Seat -eq 'enterprise') {
+        $pin = Get-DsrPinDir $Entry
+        Add (Join-Path $pin 'bin') $false $true; Add (Join-Path $pin 'trusted.json') $true $true; Add (Join-Path $pin 'accepted') $false $true
+    }
     foreach ($e in $Reg.Entries) {
         if ($e.Key -eq $Entry.Key) { continue }
         if ($e.Kind -eq 'firm') {

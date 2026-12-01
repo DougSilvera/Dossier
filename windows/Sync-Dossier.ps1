@@ -23,6 +23,10 @@
 # Plus the hub CLAUDE.md (generated section only) and a CLAUDE.md stub in each client and product
 # root that lacks one. Close Claude Code sessions in a home before applying to it.
 #
+# An enterprise home with <home>\dossier-gui\trusted.json is pinned: all and -Scope <key> skip it, writing
+# and reading nothing there, and exit 2, unless Sync runs from <home>\dossier-gui\bin. A pinned run refuses
+# (exit 1) when the home has no accepted\ folder.
+#
 # Inside a Claude session (Test-DsrInsideClaude) nothing is written into an enterprise-seat
 # entry's home or root: those steps print as skipped, and Sync exits 2. Run it from your own
 # terminal to apply them.
@@ -51,10 +55,17 @@ if ($PlanHash -and -not $Apply) { Write-DsrErr '-PlanHash goes with -Apply: it c
 if ($Json) { function Write-Host { [Console]::Error.WriteLine("$args") } }
 
 try { $reg = if ($Registry) { $Registry } else { Read-DsrRegistry -Scope $Scope }; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Write-DsrErr $_.Exception.Message; exit 1 }
+$refusal = Get-DsrPinRunRefusal $reg $Scope $PSScriptRoot; if ($refusal) { Write-DsrErr $refusal; exit 1 }
 $script:defer = [bool]$PlanHash
 $script:todo = @()
 $templates = Join-Path (Split-Path $PSScriptRoot -Parent) 'templates'
 $script:inside = Test-DsrInsideClaude
+$script:pinnedKeys = @()
+foreach ($e in $scopeEntries) {
+    if ((Test-DsrPinned $e) -and (Test-DsrPinnedCopy $e $PSScriptRoot) -and -not (Test-DsrScoped (Join-Path (Get-DsrPinDir $e) 'accepted') Container)) {
+        Write-DsrErr "Refused: '$($e.Key)' has trusted.json but no accepted\ folder in $(Get-DsrPinDir $e). Nothing was written."; exit 1
+    }
+}
 
 function Skip([string] $Action, [string] $Path, [string] $Reason) {
     $script:skips += [ordered]@{ entry = $script:entryKey; action = $Action; path = $Path; reason = $Reason }
@@ -356,6 +367,13 @@ function Invoke-Plan {
     foreach ($e in $scopeEntries) {
         Write-Host "[$($e.Key)] home $($e.Home)"
         $script:entryKey = $e.Key
+        if ((Test-DsrPinned $e) -and -not (Test-DsrPinnedCopy $e $PSScriptRoot)) {
+            $bin = Join-Path (Get-DsrPinDir $e) 'bin'
+            $script:skipped += $e.Key; $script:pinnedKeys += $e.Key
+            Skip 'write' $e.Home 'managed by its pinned copy'
+            Write-Host "  skip  $($e.Home) (managed by its pinned copy; run Sync from $bin or the enterprise pane)"
+            continue
+        }
         $script:blocked = $e.Seat -eq 'enterprise' -and $script:inside
         foreach ($r in $e.Roots) { Ensure-Dir $r }
         Ensure-Dir $e.Home
@@ -409,10 +427,12 @@ if ($Json) {
 
 if ($script:changes -eq 0 -and -not $script:skipped.Count) { Write-Host 'In sync.' }
 elseif ($script:changes -and -not $Apply) { Write-Host "$($script:changes) change(s) planned. Run with -Apply." }
-foreach ($e in @($scopeEntries | Where-Object Kind -ne 'firm')) {
+foreach ($e in @($scopeEntries | Where-Object { $_.Kind -ne 'firm' -and $_.Key -cnotin $script:pinnedKeys })) {
     if ($Apply -and (Read-DsrIdentity $e.Home).Status -ne 'ok') { Write-Host "Next for '$($e.Key)': cc -a $($e.Key), then /login as $(Get-DsrExpectText $e)." }
 }
 if ($script:skipped.Count) {
-    Write-Host "$($script:skipped.Count) change(s) skipped for $((@($script:skipped | Select-Object -Unique)) -join ', '): enterprise homes aren't written from a Claude session. Run Sync-Dossier from your own terminal."
+    $sess = @($script:skipped | Where-Object { $_ -cnotin $script:pinnedKeys })
+    if ($sess.Count) { Write-Host "$($sess.Count) change(s) skipped for $((@($sess | Select-Object -Unique)) -join ', '): enterprise homes aren't written from a Claude session. Run Sync-Dossier from your own terminal." }
+    if ($script:pinnedKeys.Count) { Write-Host "Skipped $(($script:pinnedKeys | Select-Object -Unique) -join ', '): managed by its pinned copy. Run Sync from <home>\dossier-gui\bin or the enterprise pane." }
     exit 2
 }

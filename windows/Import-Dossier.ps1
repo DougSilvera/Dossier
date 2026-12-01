@@ -8,7 +8,9 @@
 #   "repos": [{ "remote": "git@host:org/repo.git", "dir": "optional folder name" }]
 # Runs Sync-Dossier (roots, homes, rules), clones each repo that isn't in <root>\<dir> yet, then
 # runs Test-Dossier. Never touches a folder that already exists. Refuses an enterprise-seat
-# client from inside a Claude session: run it from your own terminal.
+# client from inside a Claude session: run it from your own terminal. A pinned enterprise home
+# (<home>\dossier-gui\trusted.json) is refused with exit 2 unless Import runs from its
+# <home>\dossier-gui\bin.
 #
 # -Scope (all by default, firm, or an entry key) is passed to the Sync and the doctor it runs, so
 # only that scope's entries are synced, and the key must be inside it. An enterprise key is
@@ -31,6 +33,7 @@ if ($Json) { function Write-Host { [Console]::Error.WriteLine("$args") } }
 
 try { $reg = Read-DsrRegistry -Scope $Scope; $scopeEntries = @(Get-DsrScopeEntries $reg $Scope); Set-DsrScope $reg $Scope } catch { Write-DsrErr $_.Exception.Message; exit 1 }
 
+$refusal = Get-DsrPinRunRefusal $reg $Scope $PSScriptRoot; if ($refusal) { Write-DsrErr $refusal; exit 1 }
 $entry = Find-DsrEntry $reg $Key
 if (-not $entry -or $entry.Kind -eq 'firm') {
     Write-DsrErr "No client or product '$Key' in $($reg.Path). Add it first, for example:"
@@ -51,6 +54,10 @@ if ($entry.Seat -eq 'enterprise' -and (Test-DsrInsideClaude)) {
     Write-DsrErr "Refused: '$($entry.Key)' is an enterprise seat, and this is a Claude session. Run Import-Dossier from your own terminal."
     exit 1
 }
+if ((Test-DsrPinned $entry) -and -not (Test-DsrPinnedCopy $entry $PSScriptRoot)) {
+    Write-DsrErr "Refused: '$($entry.Key)' is managed by its pinned copy. Run Import from $(Join-Path (Get-DsrPinDir $entry) 'bin') or the enterprise pane. Nothing was written."
+    exit 2
+}
 if (-not @($repos).Count) { Write-DsrErr "$what has no repos in the registry. Add \"repos\": [{ \"remote\": \"<url>\" }] to its entry."; exit 1 }
 
 function Get-ClonePlan {
@@ -67,6 +74,7 @@ $cloneSteps = @($clonePlan | Where-Object State -eq 'todo' | ForEach-Object { [o
 function Invoke-Sync([bool] $Live, [switch] $Capture) {
     $global:LASTEXITCODE = 0
     $out = & "$PSScriptRoot\Sync-Dossier.ps1" -Apply:$Live -Scope $Scope -Json:$Capture -Registry $reg -PlanHash $PlanHash -ExtraSteps $cloneSteps
+    $script:syncExit = $LASTEXITCODE
     if ($LASTEXITCODE -and $LASTEXITCODE -ne 2) { Write-DsrErr 'Sync-Dossier failed; nothing cloned.'; exit 1 }
     if ($Capture) { return (($out -join "`n") | ConvertFrom-Json) }
 }
@@ -95,4 +103,4 @@ if ($Json) {
     [ordered]@{ scope = $Scope; planHash = $sync.planHash; steps = $all; outOfScope = @($sync.outOfScope); skipped = @($sync.skipped) + $skips } | ConvertTo-Json -Depth 5
 }
 if ($failed) { exit 1 }
-exit 0
+exit $(if ($script:syncExit -eq 2) { 2 } else { 0 })
