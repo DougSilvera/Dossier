@@ -76,4 +76,6 @@ pwsh -NoProfile -File windows\tests\Test-Kit.ps1
 
 They run against a throwaway `USERPROFILE` and a stub `claude`, never your real homes.
 
+To run only the area you changed, `-ListSections` prints the section names and `-Section <name>[,<name>]` runs the sections whose name starts with the text given. The first three sections (registry validation, sync dry run, sync apply) always run first, and a few sections pull in the earlier section they build on. Sections that need the whole kit's earlier state are refused with a message. The full kit stays the check before hand-off. The shell-guard cases run 8 at a time; `-Serial` runs them one by one for debugging.
+
 The throwaway folder goes under `%TEMP%`. To put it somewhere else, for example inside your workspace so the kit's own cleanup deletes only there, pass `-ScratchRoot <folder>`. The kit makes a `dossier-test-<id>` folder under it and removes that folder when it finishes.

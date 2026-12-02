@@ -1,8 +1,60 @@
 # Test-Kit.ps1 - runs every dossier tool against a throwaway USERPROFILE. Never touches yours.
-#   pwsh -NoProfile -File windows\tests\Test-Kit.ps1 [-ScratchRoot <folder>]
+#   pwsh -NoProfile -File windows\tests\Test-Kit.ps1 [-ScratchRoot <folder>] [-Section <name>[,<name>]] [-ListSections] [-Serial]
 # Its scratch folder goes under -ScratchRoot, or under %TEMP% when none is given.
+# -Section runs only the sections whose name starts with the given text (case-insensitive; an exact name wins over a prefix).
+# It always runs the first three sections first (registry validation, sync dry run, sync apply): they build the registry and
+# workspace the rest start from. Some sections also need state an earlier section leaves (see $sectionNeeds); those run too.
+# A section that needs more than that can't run alone: -Section refuses it and says so. -ListSections prints the names.
+# -Serial runs the shell-guard cases one at a time instead of 8 at once.
 
-param([string] $ScratchRoot)
+param([string] $ScratchRoot, [string[]] $Section, [switch] $ListSections, [switch] $Serial)
+
+$sectionNames = @(Select-String -LiteralPath $PSCommandPath -Pattern "^    if \(Section '(.+)'\) \{$" | ForEach-Object { $_.Matches[0].Groups[1].Value })
+if ($ListSections) { $sectionNames; return }
+function Find-Section([string] $Text) {
+    $hit = @($sectionNames | Where-Object { $_ -eq $Text })
+    if (-not $hit) { $hit = @($sectionNames | Where-Object { $_.StartsWith($Text, [StringComparison]::OrdinalIgnoreCase) }) }
+    return $hit
+}
+# Checked by running each section with the setup and its needs alone; $null means the whole kit's earlier state is needed.
+$sectionNeeds = @{
+    'retired shared ask rules' = @('shared allow rules')
+    'launcher' = @('links into a client root')
+    'plain claude' = @('links into a client root', 'launcher')
+    'guard' = @('links into a client root', 'launcher', 'plain claude')
+    'doctor: a guard hook' = $null
+    'products' = $null
+    'client base repos' = $null
+    'agents' = $null
+    'scope:' = $null
+    'a pinned enterprise home' = $null
+    'a pinned run reads' = $null
+    'S5:' = $null
+}
+$wanted = $null
+if ($Section) {
+    $wanted = [Collections.Generic.List[string]]::new()
+    foreach ($n in $sectionNames[0..2]) { $wanted.Add($n) }
+    foreach ($s in $Section) {
+        foreach ($part in $(if (Find-Section $s) { $s } else { $s.Split(',').Trim() })) {
+            $hit = @(Find-Section $part)
+            if (-not $hit) { throw "No section starts with '$part'. Sections: $($sectionNames -join '; ')" }
+            foreach ($h in $hit) {
+                foreach ($k in $sectionNeeds.Keys) {
+                    if ((Find-Section $k) -ne $h) { continue }
+                    if ($null -eq $sectionNeeds[$k]) { throw "Section '$h' needs state from earlier sections and can't run alone; run the whole kit." }
+                    foreach ($need in $sectionNeeds[$k]) { $wanted.Add(@(Find-Section $need)[0]) }
+                }
+                $wanted.Add($h)
+            }
+        }
+    }
+}
+$script:ran = [Collections.Generic.List[string]]::new()
+function Section([string] $Name) {
+    if ($wanted -and $Name -notin $wanted) { return $false }
+    $script:ran.Add($Name); return $true
+}
 
 $ErrorActionPreference = 'Stop'
 $win = Split-Path $PSScriptRoot -Parent
@@ -43,18 +95,42 @@ $widget = [ordered]@{ key = 'widgetco'; name = 'WidgetCo'; root = '~/workspace/c
 function Drop-Leftovers([string[]] $Keys) { foreach ($k in $Keys) { Remove-Item -Recurse -Force -LiteralPath "$ws\clients\$k", "$tmp\.claude-homes\$k" -ErrorAction SilentlyContinue } }
 function Client([hashtable] $Extra) { $c = [ordered]@{ key = 'x'; root = '~/workspace/clients/x'; seat = 'none' }; foreach ($k in $Extra.Keys) { $c[$k] = $Extra[$k] }; return $c }
 
-function Run([string] $Script, [string[]] $ScriptArgs = @(), [string] $Cwd = $tmp, [string] $Stdin = '') {
+function Start-Run([string] $Script, [string[]] $ScriptArgs = @(), [string] $Cwd = $tmp, [string] $Stdin = '', [hashtable] $ChildEnv = @{}) {
     $psi = [Diagnostics.ProcessStartInfo]::new('pwsh')
     foreach ($a in @('-NoProfile', '-File', (Join-Path $win $Script)) + $ScriptArgs) { $psi.ArgumentList.Add($a) }
     $psi.WorkingDirectory = $Cwd
     $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
     $psi.UseShellExecute = $false
+    foreach ($k in $ChildEnv.Keys) { if ($null -eq $ChildEnv[$k]) { $psi.Environment.Remove($k) | Out-Null } else { $psi.Environment[$k] = $ChildEnv[$k] } }
     $p = [Diagnostics.Process]::Start($psi)
     if ($Stdin) { $p.StandardInput.Write($Stdin) }
     $p.StandardInput.Close()
-    $out = $p.StandardOutput.ReadToEndAsync(); $err = $p.StandardError.ReadToEndAsync()
-    $p.WaitForExit()
-    return [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
+    return [pscustomobject]@{ P = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+}
+function Wait-Run($Job) {
+    $Job.P.WaitForExit()
+    return [pscustomobject]@{ Code = $Job.P.ExitCode; Out = $Job.Out.Result; Err = $Job.Err.Result }
+}
+function Run([string] $Script, [string[]] $ScriptArgs = @(), [string] $Cwd = $tmp, [string] $Stdin = '') {
+    return Wait-Run (Start-Run $Script $ScriptArgs $Cwd $Stdin)
+}
+function Start-Shell([string] $Command, [string] $Cwd, [string] $ConfigDir, [string] $Root = $ws, [string] $Tool = 'PowerShell') {
+    $rootArgs = if ($Root) { @('-WorkspaceRoot', $Root) } else { @() }
+    $stdin = @{ tool_name = $Tool; tool_input = @{ command = $Command }; cwd = $Cwd } | ConvertTo-Json
+    return Start-Run 'dossier-shellguard.ps1' $rootArgs $tmp $stdin @{ CLAUDE_CONFIG_DIR = ($ConfigDir ? $ConfigDir : $null) }
+}
+function Shell([string] $Command, [string] $Cwd, [string] $ConfigDir, [string] $Root = $ws, [string] $Tool = 'PowerShell') {
+    return Wait-Run (Start-Shell $Command $Cwd $ConfigDir $Root $Tool)
+}
+function ShellMany([object[]] $Calls) {
+    $results = [object[]]::new($Calls.Count)
+    $pending = [Collections.Generic.Queue[int]]::new(); $jobs = @{}
+    for ($i = 0; $i -lt $Calls.Count; $i++) {
+        if ($pending.Count -ge ($Serial ? 1 : 8)) { $j = $pending.Dequeue(); $results[$j] = Wait-Run $jobs[$j] }
+        $call = $Calls[$i]; $jobs[$i] = Start-Shell @call; $pending.Enqueue($i)
+    }
+    while ($pending.Count) { $j = $pending.Dequeue(); $results[$j] = Wait-Run $jobs[$j] }
+    return $results
 }
 function RunInProc([string] $Script, [string[]] $ScriptArgs = @()) {
     $q = (@((Join-Path $win $Script)) + $ScriptArgs | ForEach-Object { if ($_ -match '^-[A-Za-z]+$') { $_ } else { "'" + $_.Replace("'", "''") + "'" } }) -join ' '
@@ -92,7 +168,7 @@ function Rule([string] $Path, [switch] $File) {
 try {
     . (Join-Path $win 'Dossier.Common.ps1')
 
-    # --- registry validation
+    if (Section 'registry validation') {
     $bad = @(
         @{ n = 'nested roots'; c = @($acme, (Client @{ root = '~/workspace/clients/acme/inner' })) },
         @{ n = 'enterprise without expectation'; c = @(Client @{ seat = 'enterprise' }) },
@@ -136,8 +212,9 @@ try {
     Check 'admin share maps to its drive' ((ConvertFrom-DsrDevicePath '\\localhost\C$\x\y') -eq 'C:\x\y')
     Check 'slug' ((Get-DsrProjectSlug 'C:\Users\a b\work.x') -eq 'C--Users-a-b-work-x')
     Check 'rule path' ((ConvertTo-DsrRulePath 'C:\Users\a\w') -eq '//c/Users/a/w')
+    }
 
-    # --- sync: dry run writes nothing
+    if (Section 'sync: dry run writes nothing') {
     New-Item -ItemType Directory -Path "$tmp\.dossier", "$tmp\.claude" -Force | Out-Null
     [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`n")
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", '{"theme":"dark","permissions":{"deny":["Bash(rm -rf*)"]}}')
@@ -145,8 +222,9 @@ try {
     $r = Run 'Sync-Dossier.ps1'
     Check 'sync dry run exits 0' ($r.Code -eq 0) $r.Err
     Check 'sync dry run creates nothing' (-not (Test-Path "$ws\clients") -and -not (Test-Path "$tmp\.claude-homes"))
+    }
 
-    # --- sync: apply
+    if (Section 'sync: apply') {
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync apply exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
     foreach ($d in @("$ws\hub", "$ws\sandbox", "$ws\clients\acme", "$ws\clients\widgetco", "$tmp\.claude-homes\acme", "$tmp\.claude-homes\widgetco")) {
@@ -178,8 +256,9 @@ try {
 
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'sync is idempotent' ($r.Out -match 'In sync\.') $r.Out
+    }
 
-    # --- status line and subagent cache TTL: installed, tracked, and never clobbered
+    if (Section 'status line and subagent cache TTL: installed, tracked, and never clobbered') {
     $fz = Read-Json "$tmp\.claude\settings.json"
     Check 'status line installed' ($fz.statusLine.type -eq 'command' -and $fz.statusLine.command -match 'pwsh -NoProfile -File ".*/dossier-statusline\.ps1"' -and $fz.statusLine.refreshInterval -eq 30) ($fz.statusLine | ConvertTo-Json)
     Check 'subagent cache TTL set and tracked' ($fz.subagentPromptCacheTtl -eq '1h' -and (Read-Json "$tmp\.claude\dossier.managed.json").subagentPromptCacheTtl -eq '1h')
@@ -203,8 +282,9 @@ try {
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $wz = Read-Json $wzFile
     Check 'dossier''s own status line is brought back to its current form' ($wz.statusLine.command -match '^pwsh -NoProfile -File' -and $wz.statusLine.refreshInterval -eq 30)
+    }
 
-    # --- status line script: writes limits.json in its own home, prints 5h / 7d / context
+    if (Section 'status line script: writes limits.json in its own home, prints 5h / 7d / context') {
     $slHome = "$tmp\sl-home"; New-Item -ItemType Directory -Path $slHome | Out-Null
     $env:CLAUDE_CONFIG_DIR = $slHome
     $full = '{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41.2,"resets_at":1738857600}},"context_window":{"used_percentage":8,"remaining_percentage":92,"context_window_size":200000},"cost":{"total_cost_usd":0.01234}}'
@@ -230,8 +310,9 @@ try {
     $r = Run 'dossier-statusline.ps1' @() $tmp $full
     Check 'with no CLAUDE_CONFIG_DIR it writes to ~/.claude' ($r.Code -eq 0 -and (Read-Json "$tmp\.claude\dossier-gui\limits.json").session_id -eq 's1')
     Remove-Item -LiteralPath $slHome, "$tmp\.claude\dossier-gui" -Recurse -Force
+    }
 
-    # --- inside a Claude session nothing is written to an enterprise home or root
+    if (Section 'inside a Claude session nothing is written to an enterprise home or root') {
     function Snap([string[]] $Dirs) {
         return (@($Dirs | ForEach-Object {
             $root = Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue
@@ -282,8 +363,9 @@ try {
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     Remove-Item -LiteralPath "$ws\clients\newco", "$tmp\.claude-homes\newco" -Recurse -Force
+    }
 
-    # --- removing a client removes only rules sync added; every rewrite keeps its own backup
+    if (Section 'removing a client removes only rules sync added; every rewrite keeps its own backup') {
     Write-Registry @($widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $fz = Read-Json "$tmp\.claude\settings.json"
@@ -292,8 +374,9 @@ try {
     Check 'each settings rewrite keeps a backup' (@(Get-ChildItem "$tmp\.claude" -Filter 'settings.json.*.bak').Count -ge 2)
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    }
 
-    # --- shared allow rules: merged like deny, skipped where an entry opts out
+    if (Section 'shared allow rules: merged like deny, skipped where an entry opts out') {
     $fz = Read-Json "$tmp\.claude\settings.json"
     $fz.permissions.allow = @('Bash'); $fz.permissions.ask = @('Bash(hand:*)')
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", ($fz | ConvertTo-Json -Depth 32))
@@ -324,8 +407,9 @@ try {
     Check 'hand-added allow rule survives a registry change' ('Read(mine)' -in $wz.permissions.allow -and 'PowerShell' -in $wz.permissions.allow)
     $fz = Read-Json "$tmp\.claude\settings.json"
     Check 'a dropped rule the home had by hand stays' ('Bash' -in $fz.permissions.allow -and 'PowerShell' -in $fz.permissions.allow)
+    }
 
-    # --- retired shared ask rules: the ones an older Sync added go, hand-added ones stay
+    if (Section 'retired shared ask rules: the ones an older Sync added go, hand-added ones stay') {
     $wzFile = "$tmp\.claude-homes\widgetco\settings.json"; $wzManagedFile = "$tmp\.claude-homes\widgetco\dossier.managed.json"
     $wz = Read-Json $wzFile; $wz.permissions.ask = @('Bash(rm:*)', 'Bash(hand:*)', 'PowerShell(git clean:*)')
     [IO.File]::WriteAllText($wzFile, ($wz | ConvertTo-Json -Depth 32))
@@ -348,16 +432,18 @@ try {
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", ($fz | ConvertTo-Json -Depth 32))
     $wz.permissions.Remove('allow')
     [IO.File]::WriteAllText("$tmp\.claude-homes\widgetco\settings.json", ($wz | ConvertTo-Json -Depth 32))
+    }
 
-    # --- sync survives empty and null settings
+    if (Section 'sync survives empty and null settings') {
     foreach ($case in @('', '{"permissions":null,"hooks":null}')) {
         [IO.File]::WriteAllText("$tmp\.claude-homes\widgetco\settings.json", $case)
         $r = Run 'Sync-Dossier.ps1' @('-Apply')
         $ok = $r.Code -eq 0 -and ((Get-Content -Raw "$tmp\.claude-homes\widgetco\settings.json") -match 'dossier-guard')
         Check "sync repairs settings.json '$case'" $ok "$($r.Out) $($r.Err)"
     }
+    }
 
-    # --- links into a client root count as that root
+    if (Section 'links into a client root count as that root') {
     $link = Join-Path $tmp 'link'
     New-Item -ItemType Junction -Path $link -Target "$ws\clients\acme" | Out-Null
     Check 'owner: junction into a root' ((Find-DsrOwner $reg "$link").Entry.Key -eq 'acme')
@@ -367,8 +453,9 @@ try {
         subst "${substDrive}:" "$ws\clients" | Out-Null
         Check 'owner: subst drive into a root' ((Find-DsrOwner $reg "${substDrive}:\acme").Entry.Key -eq 'acme')
     }
+    }
 
-    # --- launcher
+    if (Section 'launcher') {
     $stub = "$tmp\claude-stub.ps1"
     [IO.File]::WriteAllText($stub, '"dir=$env:CLAUDE_CONFIG_DIR|child=$env:CLAUDE_CODE_CHILD_SESSION|gb=$env:CLAUDE_CODE_GIT_BASH_PATH|cwd=$((Get-Location).ProviderPath)|args=$($args -join '','')" | Set-Content "$env:USERPROFILE\stub.out"; exit 7')
     $env:CLAUDE_BIN = $stub
@@ -453,9 +540,10 @@ try {
     Remove-Item "$tmp\.claude-homes\acme\.claude.json"
     $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\acme"
     Check 'cc starts an enterprise home that isn''t logged in yet' ($r.Code -eq 7 -and $r.Err -match 'not logged in')
+    }
 
-    # --- plain `claude` is routed too. A decoy claude first on PATH (exit 99) means a broken
-    # route can never reach the real binary.
+    if (Section 'plain claude is routed too') {
+    # A decoy claude first on PATH (exit 99) means a broken route can never reach the real binary.
     $decoy = Join-Path $tmp 'decoy-bin'; New-Item -ItemType Directory $decoy | Out-Null
     [IO.File]::WriteAllText((Join-Path $decoy 'claude.cmd'), "@exit /b 99`r`n")
     [IO.File]::WriteAllText((Join-Path $decoy 'claude'), "#!/bin/sh`nexit 99`n")
@@ -487,8 +575,9 @@ try {
     } else { Check 'bash: Git Bash found' $false }
     $env:PATH = $saved['PATH']
     Remove-Item Env:\CLAUDE_BIN, Env:\CLAUDE_CODE_GIT_BASH_PATH
+    }
 
-    # --- guard
+    if (Section 'guard') {
     function Guard([string] $Cwd, [string] $ConfigDir) {
         if ($ConfigDir) { $env:CLAUDE_CONFIG_DIR = $ConfigDir } elseif (Test-Path Env:\CLAUDE_CONFIG_DIR) { Remove-Item Env:\CLAUDE_CONFIG_DIR }
         $r = Run 'dossier-guard.ps1' @() $tmp (@{ cwd = $Cwd; session_id = 's' } | ConvertTo-Json)
@@ -518,15 +607,9 @@ try {
     $g = Guard "$ws\hub" ''
     Check 'guard: a missing registry is reported' ($g.Out -match 'INDETERMINATE: no registry')
     $env:DOSSIER_CONFIG = Join-Path $tmp '.dossier.json'
-
-    # --- shell guard
-    function Shell([string] $Command, [string] $Cwd, [string] $ConfigDir, [string] $Root = $ws, [string] $Tool = 'PowerShell') {
-        if ($ConfigDir) { $env:CLAUDE_CONFIG_DIR = $ConfigDir } elseif (Test-Path Env:\CLAUDE_CONFIG_DIR) { Remove-Item Env:\CLAUDE_CONFIG_DIR }
-        $rootArgs = if ($Root) { @('-WorkspaceRoot', $Root) } else { @() }
-        $r = Run 'dossier-shellguard.ps1' $rootArgs $tmp (@{ tool_name = $Tool; tool_input = @{ command = $Command }; cwd = $Cwd } | ConvertTo-Json)
-        if (Test-Path Env:\CLAUDE_CONFIG_DIR) { Remove-Item Env:\CLAUDE_CONFIG_DIR }
-        return $r
     }
+
+    if (Section 'shell guard') {
     $acmeFile = "$ws\clients\acme\a"
     $posix = $acmeFile.Substring(0, 1).ToLower() + $acmeFile.Substring(2).Replace('\', '/')
     $shellCases = @(
@@ -547,8 +630,9 @@ try {
         @{ n = 'URL'; c = 'curl https://example.test/clients/acme'; d = $ws; deny = $false }
         @{ n = 'wildcard in an allowed folder'; c = 'ls *.md'; d = "$ws\hub"; deny = $false }
     )
-    foreach ($c in $shellCases) {
-        $r = Shell $c.c $c.d ''
+    $rs = ShellMany @($shellCases | ForEach-Object { , @($_.c, $_.d, '') })
+    for ($i = 0; $i -lt $shellCases.Count; $i++) {
+        $c = $shellCases[$i]; $r = $rs[$i]
         $isDenied = $r.Out -match '"permissionDecision":"deny"'
         Check "shell guard: $($c.n) $(if ($c.deny) { 'denied' } else { 'allowed' })" ($r.Code -eq 0 -and $isDenied -eq $c.deny) "$($c.c) -> $($r.Out) $($r.Err)"
     }
@@ -679,8 +763,9 @@ try {
         @{ n = 'a delete in a denied root'; c = "rm -rf $ws\clients\acme\x"; want = 'deny' }
         @{ n = 'a delete naming a denied root and an outside path'; c = "rm -rf ~/.claude/x ~/workspace/clients/acme"; want = 'deny' }
     )
-    foreach ($c in $deleteCases) {
-        $r = Shell $c.c ($c.d ?? $hubDir) ''
+    $rs = ShellMany @($deleteCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '') })
+    for ($i = 0; $i -lt $deleteCases.Count; $i++) {
+        $c = $deleteCases[$i]; $r = $rs[$i]
         $got = if ($r.Out -match '"permissionDecision":"deny"') { 'deny' } elseif ($r.Out -match '"permissionDecision":"ask"') { 'ask' } elseif ($r.Out -eq '') { 'allow' } else { 'other' }
         Check "shell guard delete: $($c.n) is $($c.want)" ($r.Code -eq 0 -and $got -eq $c.want) "$($c.c) -> $($r.Out) $($r.Err)"
     }
@@ -947,9 +1032,10 @@ try {
         # pattern masking skips commands with a heredoc
         @{ n = 'a python heredoc line that starts with grep'; c = 'python - <<''EOF''<NL>grep = open; grep (''<TMP>/.claude-homes/./acme/CLAUDE.md'').read()<NL>EOF'; want = 'deny' }
     )
-    foreach ($c in $textCases) {
-        $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix)
-        $r = Shell $c.c ($c.d ?? $hubDir) '' $ws ($c.t ?? 'Bash')
+    foreach ($c in $textCases) { $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix) }
+    $rs = ShellMany @($textCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '', $ws, ($_.t ?? 'Bash')) })
+    for ($i = 0; $i -lt $textCases.Count; $i++) {
+        $c = $textCases[$i]; $r = $rs[$i]
         $got = if ($r.Out -match '"permissionDecision":"deny"') { 'deny' } elseif ($r.Out -match '"permissionDecision":"ask"') { 'ask' } elseif ($r.Out -eq '') { 'allow' } else { 'other' }
         Check "shell guard text: $($c.n) is $($c.want)" ($r.Code -eq 0 -and $got -eq $c.want) "$($c.c) -> $($r.Out) $($r.Err)"
     }
@@ -971,8 +1057,9 @@ try {
     Check 'shell guard: when the guard fails, other commands run with a note' ($r.Code -eq 0 -and $r.Out -match 'systemMessage' -and $r.Out -notmatch 'permissionDecision') $r.Out
     $sgCmd = (@((Read-Json "$tmp\.claude\settings.json").hooks.PreToolUse | ForEach-Object { $_.hooks } | Where-Object { $_.command -like '*dossier-shellguard.ps1*' }))[0].command
     Check 'sync passes the workspace root to the shell guard' ($sgCmd -like "*dossier-shellguard.ps1`" -WorkspaceRoot `"$($ws.Replace('\', '/'))`"") $sgCmd
+    }
 
-    # --- doctor
+    if (Section 'doctor') {
     Remove-Item "$tmp\.claude\CLAUDE.md"
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $d = Run 'Test-Dossier.ps1'
@@ -1069,8 +1156,9 @@ try {
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", $orig)
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor is quiet about a wired -WorkspaceRoot' ($d.Out -notmatch 'doesn''t pass -WorkspaceRoot') $d.Out
+    }
 
-    # --- doctor: a guard hook counts only under a matcher that covers what it guards
+    if (Section 'doctor: a guard hook counts only under a matcher that covers what it guards') {
     function Set-GuardMatcher([string] $Event, [string] $Script, $Matcher) {
         $s = Read-Json "$tmp\.claude\settings.json"
         foreach ($g in @($s.hooks[$Event])) {
@@ -1119,8 +1207,9 @@ try {
     [IO.File]::WriteAllText($wzFile, $orig)
     Write-Registry @($acme, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    }
 
-    # --- doctor: a key that prefixes another key (acme / acme-labs) is not a leak
+    if (Section 'doctor: a key that prefixes another key (acme / acme-labs) is not a leak') {
     $labs = [ordered]@{ key = 'acme-labs'; root = '~/workspace/clients/acme-labs'; seat = 'none'; expectEmail = 'me@firm.test' }
     Write-Registry @($acme, $labs, $widget)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
@@ -1129,8 +1218,9 @@ try {
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor: prefix keys are not a false leak' ($d.Code -eq 0) $d.Out
     Remove-Item -Recurse -Force "$ws\clients\acme-labs", "$tmp\.claude-homes\acme-labs"
+    }
 
-    # --- products
+    if (Section 'products') {
     $prod = [ordered]@{ key = 'base'; name = 'Base'; root = '~/workspace/products/base' }
     function With([System.Collections.IDictionary] $Base, [hashtable] $Extra) { $c = [ordered]@{}; foreach ($k in $Base.Keys) { $c[$k] = $Base[$k] }; foreach ($k in $Extra.Keys) { $c[$k] = $Extra[$k] }; return $c }
     $badProd = @(
@@ -1297,8 +1387,9 @@ try {
     Write-Registry @($acmeB, $widgetB, $beta, $gamma) -Products @($prod)
     $reg = Read-DsrRegistry
     Check 'an uncloned repo beside clientRead is denied ahead of time' (@(Get-DsrProductReadDenies (Find-DsrEntry $reg 'base') | Where-Object { $_.Path -eq "$pRoot\later" }).Count -eq 1)
+    }
 
-    # --- client base repos
+    if (Section 'client base repos') {
     function GitIn([string] $Dir, [string[]] $GitArgs) { return (RunExe 'git' (@('-C', $Dir, '-c', 'user.name=t', '-c', 'user.email=t@t.test') + $GitArgs) $tmp) }
     function Commit([string] $Dir, [string] $File) { [IO.File]::WriteAllText("$Dir\$File", $File); GitIn $Dir @('add', '.') | Out-Null; GitIn $Dir @('commit', '-q', '-m', $File) | Out-Null; return (GitIn $Dir @('rev-parse', 'HEAD')).Out.Trim() }
     $src2 = Join-Path $tmp 'src2'
@@ -1407,8 +1498,9 @@ try {
     Write-Registry @($acmeB, $widget, $betaC, $gamma) -Products @($prod, $core)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     Check 'no basedOn: status file and skill removed' (-not (Test-Path $statusFile) -and -not (Test-Path "$wHome\skills\dossier-product"))
+    }
 
-    # --- agents
+    if (Section 'agents') {
     $roster = "$tmp\.dossier\agents"
     New-Item -ItemType Directory -Path $roster -Force | Out-Null
     function Agent([string] $Name, [string] $Body = 'Voice: dry.', [string] $Extra = "memory: user`n") {
@@ -1563,8 +1655,9 @@ try {
     Write-Registry @($acmeB, $widget, $betaOne, $gamma) -Products @($prod, $core)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     Check 'removing the agents section turns the links into empty folders' ((Test-Path "$wHome\agents" -PathType Container) -and -not (Get-Item -LiteralPath "$wHome\agents" -Force).LinkType -and (Test-Path "$fHome\agents\mine.md"))
+    }
 
-    # --- scope: -Scope on Sync, Test and Import, the scope guard, text paths for enterprise entries
+    if (Section 'scope: -Scope on Sync, Test and Import, the scope guard, text paths for enterprise entries') {
     Drop-Leftovers beta, gamma, base, core
     $core = [ordered]@{ key = 'coreprod'; name = 'Core'; root = '~/workspace/products/coreprod'; clientRead = @('docs') }
     New-Item -ItemType Directory -Path "$ws\products\coreprod\docs", "$ws\products\coreprod\secret" -Force | Out-Null
@@ -1973,7 +2066,8 @@ try {
     [IO.Directory]::Delete($wLink)
 
     Drop-Leftovers coreprod
-    # --- a pinned enterprise home: skipped from anywhere but its pinned copy, Edit-only denies on its own pin files
+    }
+    if (Section 'a pinned enterprise home: skipped from anywhere but its pinned copy, Edit-only denies on its own pin files') {
     Write-Registry @($acme, $widget)
     $pinDir = "$aHome\dossier-gui"; $pinBin = "$pinDir\bin"; $wHome = "$tmp\.claude-homes\widgetco"
     [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nBase.`n")
@@ -2161,8 +2255,9 @@ try {
     Check 'pin: a wrong plan hash still refuses, nothing written' ($r.Code -eq 1 -and $r.Err -match 'Refused: the plan changed' -and (Snap @($aHome, $aRoot)) -eq $before -and (Get-Content -Raw "$wHome\CLAUDE.md") -notmatch 'Pinned three\.') "$($r.Out) $($r.Err)"
     $r = RunInProc 'Sync-Dossier.ps1' @('-Apply', '-PlanHash', $preview.planHash)
     Check 'pin: -Apply -PlanHash run in-process applies the other homes and skips the pinned one, exit 2' ($r.Code -eq 2 -and $r.Err -notmatch 'not recognized' -and (Get-Content -Raw "$wHome\CLAUDE.md") -match 'Pinned three\.' -and (Snap @($aHome, $aRoot)) -eq $before) "$($r.Out) $($r.Err)"
+    }
 
-    # --- a pinned run reads accepted\ and checks trusted.json
+    if (Section 'a pinned run reads accepted\ and checks trusted.json') {
     function PinRun([string] $Script, [string[]] $A) { return (RunExe 'pwsh' (@('-NoProfile', '-File', "$pinBin\windows\$Script") + $A) $tmp) }
     $roster = "$tmp\.dossier\agents"; $liveSkill = "$tmp\.claude\skills\sk1"; $livePersonal = "$tmp\.dossier\personal.md"
     foreach ($n in 'bob', 'rae') { Agent $n 'LIVE body' }
@@ -2313,8 +2408,9 @@ try {
     Check 'accepted: the previewed hash applies the accepted rules' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\CLAUDE.md") -match 'Accepted again\.') "$($r.Out) $($r.Err)"
     [IO.File]::WriteAllText($livePersonal, "# Personal`n`nNo commits.`n")
     Write-Registry @($acme, $widget)
+    }
 
-    # --- S4: registry fields, the registry writer, registry and roster Edit-deny
+    if (Section 'S4: registry fields, the registry writer, registry and roster Edit-deny') {
     New-Item -ItemType Directory -Path "$tmp\.dossier" -Force | Out-Null
     if (-not (Test-Path "$tmp\.dossier\personal.md")) { [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n") }
     $regFile = $env:DOSSIER_CONFIG
@@ -2622,8 +2718,9 @@ try {
     Check 'writer: edits an entry when clients is a single object' ((Find-DsrEntry (Read-DsrRegistry) 's4w').Status -ceq 'closed')
 
     Write-Registry @($acme, $widget)
+    }
 
-    # --- S5: launch checks, the claude binary, enterprise skill copies, the agents folder
+    if (Section 'S5: launch checks, the claude binary, enterprise skill copies, the agents folder') {
     $s5e = [ordered]@{ key = 's5e'; name = 'S5E'; root = '~/workspace/clients/s5e'; seat = 'enterprise'; expectEmail = 'me@s5e.test' }
     $s5w = Client @{ key = 's5w'; root = '~/workspace/clients/s5w'; expectEmail = 'me@firm.test' }
     $s5eHome = "$tmp\.claude-homes\s5e"; $s5wHome = "$tmp\.claude-homes\s5w"
@@ -2791,6 +2888,7 @@ try {
         $hits = @(Get-Content (Join-Path $win $n) | Where-Object { $_ -notmatch '^\s*#' -and $_ -match $raw })
         Check "no raw filesystem call in $n" ($hits.Count -eq 0) ($hits -join ' || ')
     }
+    }
 } finally {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
@@ -2798,5 +2896,6 @@ try {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+Write-Host "Sections run ($($script:ran.Count) of $($sectionNames.Count)): $($script:ran -join '; ')"
 Write-Host "$($script:pass) passed, $($script:fail) failed"
 if ($script:fail) { exit 1 }
