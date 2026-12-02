@@ -40,6 +40,7 @@ function Write-Registry($Clients, [string] $Personal = '~/.dossier/personal.md',
 }
 $acme = [ordered]@{ key = 'acme'; name = 'Acme'; root = '~/workspace/clients/acme'; seat = 'enterprise'; expectEmail = 'me@acme.test'; formerRoots = @('~/workspace/acme-old') }
 $widget = [ordered]@{ key = 'widgetco'; name = 'WidgetCo'; root = '~/workspace/clients/widgetco'; seat = 'none'; expectEmail = 'me@firm.test' }
+function Drop-Leftovers([string[]] $Keys) { foreach ($k in $Keys) { Remove-Item -Recurse -Force -LiteralPath "$ws\clients\$k", "$tmp\.claude-homes\$k" -ErrorAction SilentlyContinue } }
 function Client([hashtable] $Extra) { $c = [ordered]@{ key = 'x'; root = '~/workspace/clients/x'; seat = 'none' }; foreach ($k in $Extra.Keys) { $c[$k] = $Extra[$k] }; return $c }
 
 function Run([string] $Script, [string[]] $ScriptArgs = @(), [string] $Cwd = $tmp, [string] $Stdin = '') {
@@ -992,8 +993,59 @@ try {
     Check 'doctor: a clean workspace has no loose items' ($d.Out -notmatch 'in no registered root') $d.Out
     New-Item -ItemType Directory -Path "$ws\clients\.claude" -Force | Out-Null
     $d = Run 'Test-Dossier.ps1'
-    Check 'doctor finds a loose item inside a folder that holds roots' ($d.Out -match 'WARN\s+1 item\(s\).*clients\\\.claude') $d.Out
+    Check 'doctor: a folder beside the client roots in no root is a FAIL' ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+1 item\(s\) beside the client roots.*clients\\.claude' -and $d.Out -notmatch 'WARN\s+\d+ item') $d.Out
     Remove-Item "$ws\clients\.claude"
+    New-Item -ItemType Directory -Path "$ws\clients\gone" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a leftover root of a removed entry fails' ($d.Code -eq 1 -and $d.Out -match 'FAIL.*leftover root\?\): clients\\gone') $d.Out
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'widgetco')
+    Check 'doctor: a key scope does not run the folder scans' ($d.Out -notmatch 'beside the client roots') $d.Out
+    Remove-Item "$ws\clients\gone"
+    New-Item -ItemType Directory -Path "$ws\stray" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: other loose items under the workspace still WARN' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+1 item\(s\) under .*: stray' -and $d.Out -notmatch 'beside the client roots') $d.Out
+    Remove-Item "$ws\stray"
+
+    # homes folders (B20)
+    New-Item -ItemType Directory -Path "$tmp\.claude-homes\gone" -Force | Out-Null
+    foreach ($n in 'Documents', '.dossier', 'workspace') { New-Item -ItemType Directory -Path "$tmp\$n" -Force | Out-Null }
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: an unregistered folder in a homes folder fails' ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+1 folder\(s\) in .*\.claude-homes that no entry registers as its home.*: gone') $d.Out
+    Check 'doctor: the profile and its folders are not scanned as homes folders' ($d.Out -notmatch 'Documents|WARN.*profile') $d.Out
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'widgetco')
+    Check 'doctor: a key scope does not scan homes folders' ($d.Out -notmatch 'no entry registers') $d.Out
+    Remove-Item "$tmp\.claude-homes\gone"
+    $regText = [IO.File]::ReadAllText($env:DOSSIER_CONFIG)
+    $acmeFormer = [ordered]@{}; foreach ($k in $acme.Keys) { $acmeFormer[$k] = $acme[$k] }; $acmeFormer.formerRoots = @('~/workspace/clients/acme-old')
+    Write-Registry @($acmeFormer, $widget)
+    New-Item -ItemType Directory -Path "$ws\clients\acme-old" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a formerRoots folder still on disk is a WARN, not a leftover-root FAIL' ($d.Out -match 'WARN\s+1 former root\(s\) still exist: clients\\acme-old' -and $d.Out -notmatch 'beside the client roots') $d.Out
+    Remove-Item "$ws\clients\acme-old"
+    Write-Registry @($acme, $widget, (Client @{ key = 'top'; root = '~/workspace/top' }))
+    New-Item -ItemType Directory -Path "$ws\loosey" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a client root directly in workspaceRoot does not make it a client-roots folder' ($d.Out -match 'WARN\s+1 item\(s\) under .*: loosey' -and $d.Out -notmatch 'beside the client roots') $d.Out
+    Remove-Item "$ws\loosey"
+    $out = "$tmp-out"
+    Write-Registry @((Client @{ key = 'xh'; root = "$out\workspace\clients\xh"; home = '~/xhome' })) -Top @{ workspaceRoot = "$out\workspace"; firm = [ordered]@{ hubRoot = "$out\workspace\hub"; sandboxRoot = "$out\workspace\sandbox"; expectEmail = 'me@firm.test' } }
+    New-Item -ItemType Directory -Path "$out\workspace", "$tmp\unregistered-here" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: with workspaceRoot outside the profile, the profile is still never scanned for homes' ($d.Out -match "WARN\s+home of 'xh' is in " -and $d.Out -notmatch 'no entry registers') $d.Out
+    Remove-Item -Recurse -Force $out, "$tmp\unregistered-here" -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($env:DOSSIER_CONFIG, $regText)
+    foreach ($case in @(
+        @{ n = 'the profile'; home = '~/xhome'; at = $tmp },
+        @{ n = 'workspaceRoot'; home = '~/workspace/xhome'; at = $ws },
+        @{ n = 'a folder that holds client roots'; home = '~/workspace/clients/xhome'; at = "$ws\clients" })) {
+        Write-Registry @($acme, $widget, (Client @{ key = 'xh'; root = '~/workspace/clients/xh'; home = $case.home })) 
+        if ($case.at -eq $tmp) { New-Item -ItemType Directory -Path "$tmp\unregistered-here" -Force | Out-Null }
+        New-Item -ItemType Directory -Path "$($case.at)\xhome" -Force | Out-Null
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor: a home directly in $($case.n) gets a WARN, not a scan" ($d.Out -match "WARN\s+home of 'xh' is in " -and $d.Out -notmatch 'no entry registers' -and $d.Out -notmatch 'beside the client roots|FAIL.*(Documents|products)') $d.Out
+        Remove-Item -Recurse "$tmp\unregistered-here", "$($case.at)\xhome" -ErrorAction SilentlyContinue
+    }
+    [IO.File]::WriteAllText($env:DOSSIER_CONFIG, $regText)
     Set-Login "$tmp\.claude-homes\acme\.claude.json" 'me@firm.test'
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor finds a wrong login' ($d.Out -match 'FAIL\s+\[acme\] logged in as me@firm.test')
@@ -1076,6 +1128,7 @@ try {
     New-Item -ItemType Directory -Path "$tmp\.claude-homes\acme-labs\projects\$(Get-DsrProjectSlug "$ws\clients\acme-labs")" -Force | Out-Null
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor: prefix keys are not a false leak' ($d.Code -eq 0) $d.Out
+    Remove-Item -Recurse -Force "$ws\clients\acme-labs", "$tmp\.claude-homes\acme-labs"
 
     # --- products
     $prod = [ordered]@{ key = 'base'; name = 'Base'; root = '~/workspace/products/base' }
@@ -1512,6 +1565,7 @@ try {
     Check 'removing the agents section turns the links into empty folders' ((Test-Path "$wHome\agents" -PathType Container) -and -not (Get-Item -LiteralPath "$wHome\agents" -Force).LinkType -and (Test-Path "$fHome\agents\mine.md"))
 
     # --- scope: -Scope on Sync, Test and Import, the scope guard, text paths for enterprise entries
+    Drop-Leftovers beta, gamma, base, core
     $core = [ordered]@{ key = 'coreprod'; name = 'Core'; root = '~/workspace/products/coreprod'; clientRead = @('docs') }
     New-Item -ItemType Directory -Path "$ws\products\coreprod\docs", "$ws\products\coreprod\secret" -Force | Out-Null
     $wsRepo = [ordered]@{ key = 'widgetco'; name = 'WidgetCo'; root = '~/workspace/clients/widgetco'; seat = 'none'; expectEmail = 'me@firm.test'; repos = @(@{ remote = 'git@example.test:o/r.git' }) }
@@ -1587,6 +1641,7 @@ try {
     Check 'guard firm: writing refused' ((& { try { Write-DsrScoped "$aHome\x.txt" 'x'; $false } catch { $true } }) -and -not (Test-Path "$aHome\x.txt"))
     Check 'guard firm: a sibling with the enterprise name as a prefix is allowed' (-not (& $threw "$ws\clients\acme-labs"))
     Check 'guard firm: the folder above an enterprise root is allowed' (-not (& $threw "$ws\clients"))
+    Check 'guard firm: the homes folder can be listed, an enterprise home in it cannot' ((-not (& { try { Get-DsrScopedChildren "$tmp\.claude-homes" -Directory | Out-Null; $false } catch { $true } })) -and (& $threw $aHome))
     Check 'guard firm: other entries allowed' ((-not (& $threw "$tmp\.claude-homes\widgetco")) -and (-not (& $threw "$ws\clients\widgetco")) -and (-not (& $threw $tmp)))
     Check 'guard firm: device path form cannot slip past' (& $threw "\\?\$aHome")
     Set-DsrScope $x 'widgetco'
@@ -1617,6 +1672,10 @@ try {
         Check 'scope firm: apply finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -match 'In sync\.|done ' -and $r.Err -eq '') "$($r.Out) $($r.Err)"
         $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
         Check 'scope firm: doctor finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -match '\[acme\] managed in its own pane' -and $r.Out -notmatch '\[acme\] logged in|\[acme\] not logged in' -and $r.Out -match 'No FAIL') "$($r.Out) $($r.Err)"
+        New-Item -ItemType Directory -Path "$tmp\.claude-homes\gone" -Force | Out-Null
+        $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+        Check 'scope firm: the homes scan finds an unregistered folder by name with acme unreadable' ($r.Code -eq 1 -and $r.Out -match '(?m)FAIL\s+1 folder\(s\) in .*\.claude-homes.*: gone\s*$' -and $r.Out -notmatch 'registry:' -and $r.Err -eq '') "$($r.Out) $($r.Err)"
+        Remove-Item "$tmp\.claude-homes\gone"
         $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Scope', 'firm')
         Check 'scope firm: import finishes with acme unreadable' ($r.Code -eq 0 -and $r.Out -notmatch '\[acme\] home' -and $r.Out -match 'managed in its own pane') "$($r.Out) $($r.Err)"
     } finally {
@@ -1844,6 +1903,7 @@ try {
     Check 'sync -Json lists a missing shared skill as skipped, as the text says' ($r.Out -match "warn\s+shared skill .*nope-skill doesn't exist" -and @(SyncSkipped @('-Scope', 'widgetco') | Where-Object { $_.entry -ceq 'widgetco' -and $_.action -ceq 'link' -and $_.path -ceq "$tmp\.claude-homes\widgetco\skills\nope-skill" -and $_.reason -match "doesn't exist" }).Count -eq 1) $r.Out
     Write-Registry @($acme, $wsRepo) -Products @($core)
 
+    Drop-Leftovers newco, procco
     $t = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
     $tj = Run 'Test-Dossier.ps1' @('-Scope', 'firm', '-Json')
     $j = J $tj
@@ -1912,6 +1972,7 @@ try {
     Check 'scope firm: doctor reports the junction as a link into another home' ($r.Out -match 'links into another home' -and (Snap @($aHome, $aRoot)) -eq $before) $r.Out
     [IO.Directory]::Delete($wLink)
 
+    Drop-Leftovers coreprod
     # --- a pinned enterprise home: skipped from anywhere but its pinned copy, Edit-only denies on its own pin files
     Write-Registry @($acme, $widget)
     $pinDir = "$aHome\dossier-gui"; $pinBin = "$pinDir\bin"; $wHome = "$tmp\.claude-homes\widgetco"
