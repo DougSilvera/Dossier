@@ -26,7 +26,7 @@ $env:DOSSIER_CONFIG = Join-Path $tmp '.dossier.json'
 $ws = Join-Path $tmp 'workspace'
 $substDrive = $null
 
-function Write-Registry($Clients, [string] $Personal = '~/.dossier/personal.md', [string[]] $Shared = @(), $Products = @(), $Agents = $null, $Permissions = $null) {
+function Write-Registry($Clients, [string] $Personal = '~/.dossier/personal.md', [string[]] $Shared = @(), $Products = @(), $Agents = $null, $Permissions = $null, $Top = $null) {
     $r = [ordered]@{
         workspaceRoot = '~/workspace'; personalRules = $Personal; sharedSkills = $Shared
         firm = [ordered]@{ hubRoot = '~/workspace/hub'; sandboxRoot = '~/workspace/sandbox'; expectEmail = 'me@firm.test' }
@@ -35,6 +35,7 @@ function Write-Registry($Clients, [string] $Personal = '~/.dossier/personal.md',
     }
     if ($Agents) { $r.agents = $Agents }
     if ($Permissions) { $r.permissions = $Permissions }
+    if ($Top) { foreach ($k in $Top.Keys) { $r[$k] = $Top[$k] } }
     [IO.File]::WriteAllText($env:DOSSIER_CONFIG, ($r | ConvertTo-Json -Depth 8))
 }
 $acme = [ordered]@{ key = 'acme'; name = 'Acme'; root = '~/workspace/clients/acme'; seat = 'enterprise'; expectEmail = 'me@acme.test'; formerRoots = @('~/workspace/acme-old') }
@@ -2241,6 +2242,315 @@ try {
     $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply', '-PlanHash', $preview.planHash)
     Check 'accepted: the previewed hash applies the accepted rules' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\CLAUDE.md") -match 'Accepted again\.') "$($r.Out) $($r.Err)"
     [IO.File]::WriteAllText($livePersonal, "# Personal`n`nNo commits.`n")
+    Write-Registry @($acme, $widget)
+
+    # --- S4: registry fields, the registry writer, registry and roster Edit-deny
+    New-Item -ItemType Directory -Path "$tmp\.dossier" -Force | Out-Null
+    if (-not (Test-Path "$tmp\.dossier\personal.md")) { [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n") }
+    $regFile = $env:DOSSIER_CONFIG
+    $roster = "$tmp\s4roster"
+    New-Item -ItemType Directory -Path $roster -Force | Out-Null
+    [IO.File]::WriteAllText("$roster\bob.md", "---`nname: bob`nmemory: user`n---`nVoice: dry.`n")
+    $s4Agents = @{ source = '~/s4roster'; roles = @{ builder = 'bob' } }
+    function S4E([hashtable] $Extra = @{}) { $c = [ordered]@{ key = 's4e'; name = 'S4E'; root = '~/workspace/clients/s4e'; seat = 'enterprise'; expectEmail = 'me@s4e.test' }; foreach ($k in $Extra.Keys) { $c[$k] = $Extra[$k] }; return $c }
+    function S4W([hashtable] $Extra = @{}) { return (Client (@{ key = 's4w'; root = '~/workspace/clients/s4w'; expectEmail = 'me@firm.test' } + $Extra)) }
+    function S4Reg($Clients, $Top = $null, $Products = @()) { Write-Registry $Clients -Top $Top -Products $Products -Agents $s4Agents }
+    function S4Err { $m = ''; try { Read-DsrRegistry | Out-Null } catch { $m = $_.Exception.Message }; return $m }
+    function S4Trust { $x = Read-DsrRegistry -Scope s4e; Set-DsrScope $x 's4e'; $h = Get-DsrTrustHashes $x (Find-DsrEntry $x 's4e'); $script:DsrScope = $null; return $h }
+    $guiOk = @{ enabled = $true; hostAuth = 'subscription'; avatars = $true; onTop = @('firm', 's4e'); retentionDays = 7; terminal = 'wt'; minClaudeVersion = '2.1.331' }
+
+    # reader: bad values are registry errors
+    $s4Bad = @(
+        @{ n = 'a gui that is not an object'; c = @((S4W)); t = @{ gui = 'on' }; p = 'gui must be an object' }
+        @{ n = 'a gui.enabled that is not a bool'; c = @((S4W)); t = @{ gui = @{ enabled = 'yes' } }; p = 'gui\.enabled' }
+        @{ n = 'a gui.avatars that is not a bool'; c = @((S4W)); t = @{ gui = @{ avatars = 'yes' } }; p = 'gui\.avatars' }
+        @{ n = 'an unknown gui.hostAuth'; c = @((S4W)); t = @{ gui = @{ hostAuth = 'cloud' } }; p = 'gui\.hostAuth' }
+        @{ n = 'a negative gui.retentionDays'; c = @((S4W)); t = @{ gui = @{ retentionDays = -1 } }; p = 'retentionDays' }
+        @{ n = 'a gui.onTop that is not keys'; c = @((S4W)); t = @{ gui = @{ onTop = @(1) } }; p = 'onTop' }
+        @{ n = 'an unknown gui.terminal'; c = @((S4W)); t = @{ gui = @{ terminal = 'tmux' } }; p = 'gui\.terminal' }
+        @{ n = 'a malformed gui.minClaudeVersion'; c = @((S4W)); t = @{ gui = @{ minClaudeVersion = '2.1' } }; p = 'minClaudeVersion' }
+        @{ n = 'an unknown gui field'; c = @((S4W)); t = @{ gui = @{ colour = 'red' } }; p = 'gui\.colour is not a gui field' }
+        @{ n = 'a global hostAuth of apiKey inherited by an enterprise seat'; c = @((S4E), (S4W)); t = @{ gui = @{ hostAuth = 'apiKey' } }; p = 'enterprise seat.*hostAuth' }
+        @{ n = 'apiKey on an enterprise entry'; c = @((S4E @{ gui = @{ hostAuth = 'apiKey' } })); t = $null; p = 'enterprise seat.*hostAuth' }
+        @{ n = 'an entry gui of true'; c = @((S4W @{ gui = $true })); t = $null; p = 'false or an object' }
+        @{ n = 'an unknown entry gui field'; c = @((S4W @{ gui = @{ terminal = 'wt' } })); t = $null; p = 'not an entry gui field' }
+        @{ n = 'an entry gui.avatars that is not a bool'; c = @((S4W @{ gui = @{ avatars = 1 } })); t = $null; p = 'gui\.avatars' }
+        @{ n = 'an unknown entry gui.hostAuth'; c = @((S4W @{ gui = @{ hostAuth = 'cloud' } })); t = $null; p = 'gui\.hostAuth' }
+        @{ n = 'a status that is not active, paused or closed'; c = @((S4W @{ status = 'archived' })); t = $null; p = "status 'archived' must be active, paused or closed" }
+        @{ n = 'a status in the wrong case'; c = @((S4W @{ status = 'Active' })); t = $null; p = 'status' }
+        @{ n = 'an empty status'; c = @((S4W @{ status = '' })); t = $null; p = 'status' }
+        @{ n = 'permissions that are not an object'; c = @((S4W @{ permissions = 'Bash' })); t = $null; p = 'permissions must be an object' }
+        @{ n = 'a permissions list other than allow, ask, deny'; c = @((S4W @{ permissions = @{ allowed = @('Bash') } })); t = $null; p = 'permissions\.allowed' }
+        @{ n = 'a rule that is not a string'; c = @((S4W @{ permissions = @{ allow = @(1) } })); t = $null; p = 'rule strings' }
+        @{ n = 'an empty rule'; c = @((S4W @{ permissions = @{ deny = @('') } })); t = $null; p = 'rule strings' }
+        @{ n = 'an agentsEditRegistry that is not a bool'; c = @((S4W)); t = @{ agentsEditRegistry = 'yes' }; p = 'agentsEditRegistry must be true or false' }
+    )
+    foreach ($b in $s4Bad) {
+        S4Reg $b.c $b.t
+        $m = S4Err
+        Check "registry rejects $($b.n)" ($m -match $b.p) $m
+    }
+    S4Reg @((S4W)) -Products @([ordered]@{ key = 's4p'; root = '~/workspace/products/s4p'; status = 'done' })
+    Check 'registry rejects a product status that is not active, paused or closed' ((S4Err) -match "product 's4p' status 'done'")
+
+    # reader: resolved values
+    S4Reg @((S4W), (S4E)) @{ gui = $guiOk }
+    $x = Read-DsrRegistry
+    Check 'registry: no per-entry gui, status or permissions resolves to the defaults' ($x.Entries.Count -eq 3 -and (@($x.Entries | Where-Object { $_.Status -ceq 'active' -and $_.Permissions.Allow.Count -eq 0 -and $_.Permissions.Ask.Count -eq 0 -and $_.Permissions.Deny.Count -eq 0 }).Count -eq 3) -and -not $x.AgentsEditRegistry)
+    Check 'registry: the global gui is exposed' ($x.Gui.Enabled -and $x.Gui.HostAuth -ceq 'subscription' -and $x.Gui.RetentionDays -eq 7 -and ($x.Gui.OnTop -join ',') -ceq 'firm,s4e' -and $x.Gui.Terminal -ceq 'wt' -and $x.Gui.MinClaudeVersion -ceq '2.1.331')
+    Check 'registry: every entry defaults to the global hostAuth, enterprise included' (@($x.Entries | Where-Object { $_.Gui.HostAuth -ceq 'subscription' -and $_.Gui.Enabled -and $_.Gui.Avatars }).Count -eq 3)
+    Check 'registry: its hash is that of the text read' ($x.Hash -ceq (Get-DsrTextHash ([IO.File]::ReadAllText($regFile)))) $x.Hash
+    S4Reg @((S4W @{ gui = @{ hostAuth = 'apiKey'; avatars = $false }; status = 'paused'; permissions = @{ allow = @('Bash(a:*)'); ask = @('Bash(b:*)'); deny = @('Bash(c:*)') } }), (S4E @{ gui = @{ hostAuth = 'none' }; status = 'closed' }), (Client @{ key = 's4x'; root = '~/workspace/clients/s4x'; expectEmail = 'me@firm.test'; gui = $false })) @{ gui = $guiOk; agentsEditRegistry = $true }
+    $x = Read-DsrRegistry
+    $xw = Find-DsrEntry $x 's4w'; $xe = Find-DsrEntry $x 's4e'; $xx = Find-DsrEntry $x 's4x'
+    Check 'registry: an entry gui overrides hostAuth and avatars (apiKey is fine off an enterprise seat)' ($xw.Gui.HostAuth -ceq 'apiKey' -and -not $xw.Gui.Avatars -and $xw.Gui.Enabled -and $xe.Gui.HostAuth -ceq 'none' -and $xe.Gui.Avatars)
+    Check 'registry: gui false turns the GUI off for that entry only' (-not $xx.Gui.Enabled -and $xw.Gui.Enabled -and $xe.Gui.Enabled)
+    Check 'registry: status and per-entry permissions are exposed' ($xw.Status -ceq 'paused' -and $xe.Status -ceq 'closed' -and $xw.Permissions.Allow -ceq 'Bash(a:*)' -and $xw.Permissions.Ask -ceq 'Bash(b:*)' -and $xw.Permissions.Deny -ceq 'Bash(c:*)' -and $xe.Permissions.Allow.Count -eq 0)
+    Check 'registry: agentsEditRegistry true is exposed' ($x.AgentsEditRegistry -eq $true)
+    S4Reg @((S4E @{ gui = $false })) @{ gui = @{ hostAuth = 'apiKey' } }
+    Check 'registry: an inherited apiKey is an error for an enterprise entry even when its gui is off' ((S4Err) -match 'enterprise seat.*hostAuth')
+    S4Reg @((S4W))
+    $x = Read-DsrRegistry
+    Check 'registry: with no gui section the GUI is on, hosting is off' ($x.Gui.Enabled -and $x.Gui.HostAuth -ceq 'none' -and $x.Entries[1].Gui.HostAuth -ceq 'none' -and -not $x.AgentsEditRegistry)
+    $other = ([IO.File]::ReadAllText($regFile)).Replace('s4w', 's4z')
+    $y = Read-DsrRegistry -Text $other
+    Check 'registry: -Text parses that text, not the file, and hashes it' ($y.Entries[1].Key -ceq 's4z' -and $y.Hash -ceq (Get-DsrTextHash $other) -and $y.Hash -cne $x.Hash)
+
+    # trust hashes: the new fields feed them
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk }
+    $t0 = S4Trust
+    S4Reg @((S4E @{ gui = @{ avatars = $false } }), (S4W)) @{ gui = $guiOk }
+    $t1 = S4Trust
+    Check 'trust: the enterprise entry gui is in its entry hash' ($t1['registry:entry'] -cne $t0['registry:entry'] -and $t1['registry:gui'] -ceq $t0['registry:gui'])
+    S4Reg @((S4E @{ permissions = @{ deny = @('Bash(x:*)') } }), (S4W)) @{ gui = $guiOk }
+    Check 'trust: the enterprise entry permissions are in its entry hash' ((S4Trust)['registry:entry'] -cne $t0['registry:entry'])
+    S4Reg @((S4E @{ status = 'paused' }), (S4W)) @{ gui = $guiOk }
+    Check 'trust: the enterprise entry status is in its entry hash' ((S4Trust)['registry:entry'] -cne $t0['registry:entry'])
+    $guiRet = $guiOk.Clone(); $guiRet.retentionDays = 3
+    S4Reg @((S4E), (S4W)) @{ gui = $guiRet }
+    $t2 = S4Trust
+    Check 'trust: the global gui is in registry:gui, not the entry hash' ($t2['registry:gui'] -cne $t0['registry:gui'] -and $t2['registry:entry'] -ceq $t0['registry:entry'])
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk; agentsEditRegistry = $true }
+    $t3 = S4Trust
+    Check 'trust: agentsEditRegistry feeds no enterprise hash (its home keeps the deny either way)' ((($t3.Keys | Sort-Object) -join ',') -ceq (($t0.Keys | Sort-Object) -join ',') -and @($t0.Keys | Where-Object { $t0[$_] -cne $t3[$_] }).Count -eq 0)
+    S4Reg @((S4E), (S4W @{ status = 'closed' })) @{ gui = $guiOk }
+    $t4 = S4Trust
+    Check 'trust: another entry''s status feeds nothing (its deny rules are computed whatever it is)' (@($t4.Keys | Where-Object { $t4[$_] -cne $t0[$_] }).Count -eq 0)
+
+    # sync: per-entry permissions, registry and roster Edit-deny
+    $s4Perm = [ordered]@{ allow = @('Bash(s4own:*)'); ask = @('Bash(s4ask:*)'); deny = @('Bash(s4deny:*)') }
+    $regRule = 'Edit(' + (ConvertTo-DsrRulePath $regFile) + ')'
+    $rosterRule = 'Edit(' + (ConvertTo-DsrRulePath $roster) + '/**)'
+    $fzF = "$tmp\.claude\settings.json"; $ezF = "$tmp\.claude-homes\s4e\settings.json"; $wzF = "$tmp\.claude-homes\s4w\settings.json"
+    S4Reg @((S4E), (S4W @{ permissions = $s4Perm })) @{ gui = $guiOk }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync with per-entry permissions exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $fz = Read-Json $fzF; $ez = Read-Json $ezF; $wz = Read-Json $wzF; $wm = Read-Json "$tmp\.claude-homes\s4w\dossier.managed.json"
+    Check 'permissions: the entry''s allow, ask and deny reach its home' ('Bash(s4own:*)' -in $wz.permissions.allow -and 'Bash(s4ask:*)' -in $wz.permissions.ask -and 'Bash(s4deny:*)' -in $wz.permissions.deny) ($wz.permissions | ConvertTo-Json -Depth 4)
+    Check 'permissions: no other home gets them' (@(@($fz, $ez) | ForEach-Object { $_.permissions | ConvertTo-Json -Depth 4 } | Where-Object { $_ -match 's4own|s4ask|s4deny' }).Count -eq 0)
+    Check 'permissions: they are tracked in the managed file' ('Bash(s4own:*)' -in $wm.allow -and 'Bash(s4ask:*)' -in $wm.ask -and 'Bash(s4deny:*)' -in $wm.deny -and $regRule -in $wm.deny)
+    Check 'permissions: the computed denies stay beside an entry deny' ($regRule -in $wz.permissions.deny -and (Rule "$ws\clients\s4e") -in $wz.permissions.deny)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync with per-entry permissions is idempotent' ($r.Out -match 'In sync\.') $r.Out
+    $wz.permissions.ask = @($wz.permissions.ask) + 'Bash(hand:*)'
+    [IO.File]::WriteAllText($wzF, ($wz | ConvertTo-Json -Depth 32))
+    $perm2 = [ordered]@{ allow = @('Bash(s4own:*)'); ask = @('Bash(s4ask:*)', 'Bash(hand:*)'); deny = @('Bash(s4deny:*)') }
+    S4Reg @((S4E), (S4W @{ permissions = $perm2 })) @{ gui = $guiOk }
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $wm = Read-Json "$tmp\.claude-homes\s4w\dossier.managed.json"
+    Check 'permissions: a rule the home already had by hand is not tracked' ('Bash(hand:*)' -notin $wm.ask -and 'Bash(s4ask:*)' -in $wm.ask)
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $wz = Read-Json $wzF; $wm = Read-Json "$tmp\.claude-homes\s4w\dossier.managed.json"
+    Check 'permissions: dropped from the registry, they leave the home; the hand-added rule stays' ($r.Code -eq 0 -and 'Bash(s4own:*)' -notin @($wz.permissions.allow) -and 'Bash(s4deny:*)' -notin $wz.permissions.deny -and (@($wz.permissions.ask) -join ',') -ceq 'Bash(hand:*)' -and -not $wm.Contains('ask') -and -not $wm.Contains('allow') -and $regRule -in $wz.permissions.deny) "$($wz.permissions | ConvertTo-Json -Depth 4) $($wm | ConvertTo-Json)"
+
+    $fz = Read-Json $fzF; $ez = Read-Json $ezF
+    Check 'registry deny: every home gets Edit on the registry, and no Read' (@($fz, $ez, $wz | Where-Object { $regRule -in $_.permissions.deny -and $regRule.Replace('Edit(', 'Read(') -notin $_.permissions.deny }).Count -eq 3)
+    Check 'roster deny: Edit on the roster folder in every home but the firm''s' ($rosterRule -notin $fz.permissions.deny -and $rosterRule -in $ez.permissions.deny -and $rosterRule -in $wz.permissions.deny -and $rosterRule.Replace('Edit(', 'Read(') -notin $wz.permissions.deny)
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk; agentsEditRegistry = $true }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $fz = Read-Json $fzF; $ez = Read-Json $ezF; $wz = Read-Json $wzF
+    Check 'agentsEditRegistry: the registry deny leaves firm-account homes' ($r.Code -eq 0 -and $regRule -notin $fz.permissions.deny -and $regRule -notin $wz.permissions.deny) "$($r.Out) $($r.Err)"
+    Check 'agentsEditRegistry: the enterprise home keeps it, and the roster deny stays' ($regRule -in $ez.permissions.deny -and $rosterRule -in $ez.permissions.deny -and $rosterRule -in $wz.permissions.deny -and $rosterRule -notin $fz.permissions.deny)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'agentsEditRegistry: idempotent' ($r.Out -match 'In sync\.') $r.Out
+
+    # shell guard: command-line writes to the registry or the roster, from a home that denies them
+    $wHome = "$tmp\.claude-homes\s4w"; $fHome = "$tmp\.claude"; $eHome = "$tmp\.claude-homes\s4e"
+    function S4Writes([string] $HomeDir, [string] $Cwd, [string] $Label, [bool] $RegDenied, [bool] $RosterDenied) {
+        $cases = @(
+            @{ n = 'Set-Content to the registry'; c = 'Set-Content ~/.dossier.json "{}"'; t = 'PowerShell'; d = $RegDenied }
+            @{ n = 'Out-File to the registry through $env:USERPROFILE'; c = '"{}" | Out-File $env:USERPROFILE\.dossier.json'; t = 'PowerShell'; d = $RegDenied }
+            @{ n = 'Copy-Item onto the registry'; c = 'Copy-Item x.json ~/.dossier.json'; t = 'PowerShell'; d = $RegDenied }
+            @{ n = 'a redirect into the registry'; c = 'echo {} > ~/.dossier.json'; t = 'Bash'; d = $RegDenied }
+            @{ n = 'sed -i on the registry'; c = 'sed -i s/a/b/ ~/.dossier.json'; t = 'Bash'; d = $RegDenied }
+            @{ n = 'tee to the registry'; c = 'echo x | tee ~/.dossier.json'; t = 'Bash'; d = $RegDenied }
+            @{ n = 'deleting the registry'; c = 'rm ~/.dossier.json'; t = 'Bash'; d = $RegDenied }
+            @{ n = 'Set-Content into the roster'; c = "Set-Content $roster\bob.md x"; t = 'PowerShell'; d = $RosterDenied }
+            @{ n = 'an append into the roster'; c = 'echo x >> ~/s4roster/bob.md'; t = 'Bash'; d = $RosterDenied }
+            @{ n = 'reading the registry (PowerShell)'; c = 'Get-Content ~/.dossier.json'; t = 'PowerShell'; d = $false }
+            @{ n = 'reading the registry (Bash)'; c = 'cat ~/.dossier.json | head -5'; t = 'Bash'; d = $false }
+            @{ n = 'reading the roster'; c = "Get-Content $roster\bob.md"; t = 'PowerShell'; d = $false }
+        )
+        foreach ($c in $cases) {
+            $r = Shell $c.c $Cwd $HomeDir $ws $c.t
+            $denied = $r.Out -match '"permissionDecision":"deny"'
+            Check "shell guard ($Label): $($c.n) $(if ($c.d) { 'denied' } else { 'allowed' })" ($r.Code -eq 0 -and $denied -eq $c.d -and ($c.d -or $r.Out -notmatch '"deny"')) "$($c.c) -> $($r.Out) $($r.Err)"
+        }
+    }
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk }
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    S4Writes $wHome "$ws\clients\s4w" 'client home' $true $true
+    S4Writes $eHome "$ws\clients\s4e" 'enterprise home' $true $true
+    S4Writes $fHome "$ws\hub" 'firm home' $true $false
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk; agentsEditRegistry = $true }
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    S4Writes $wHome "$ws\clients\s4w" 'client home, agentsEditRegistry' $false $true
+    S4Writes $fHome "$ws\hub" 'firm home, agentsEditRegistry' $false $false
+    S4Writes $eHome "$ws\clients\s4e" 'enterprise home, agentsEditRegistry' $true $true
+
+    # doctor: the new denies and the new registry errors
+    S4Reg @((S4E), (S4W @{ permissions = $s4Perm })) @{ gui = $guiOk }
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $r = Run 'Test-Dossier.ps1'
+    Check 'doctor: deny rules in place for the entry with its own permissions' ($r.Out -match 'ok\s+\[s4w\] deny rules in place' -and $r.Out -match 'ok\s+\[s4e\] deny rules in place' -and $r.Out -notmatch 'FAIL\s+\[s4') $r.Out
+    foreach ($case in @(
+        @{ n = 'registry'; f = $wzF; e = 'Edit(' + (ConvertTo-DsrRulePath $regFile) + ')'; k = 's4w'; p = 'dossier\.json' }
+        @{ n = 'registry (enterprise)'; f = $ezF; e = $regRule; k = 's4e'; p = 'dossier\.json' }
+        @{ n = 'roster'; f = $ezF; e = $rosterRule; k = 's4e'; p = 's4roster' }
+        @{ n = 'entry deny'; f = $wzF; e = 'Bash(s4deny:*)'; k = 's4w'; p = 's4deny' }
+    )) {
+        $orig = [IO.File]::ReadAllText($case.f)
+        $j = Read-Json $case.f; $j.permissions.deny = @($j.permissions.deny | Where-Object { $_ -cne $case.e })
+        [IO.File]::WriteAllText($case.f, ($j | ConvertTo-Json -Depth 32))
+        $r = Run 'Test-Dossier.ps1'
+        Check "doctor: a missing $($case.n) deny rule is a FAIL" ($r.Code -eq 1 -and $r.Out -match "FAIL\s+\[$($case.k)\] missing deny rules: .*$($case.p)") $r.Out
+        [IO.File]::WriteAllText($case.f, $orig)
+    }
+    S4Reg @((S4E), (S4W)) @{ gui = $guiOk; agentsEditRegistry = $true }
+    $r = Run 'Test-Dossier.ps1'
+    Check 'doctor: after agentsEditRegistry is turned on, a firm-account home that still has the deny is not a FAIL' ($r.Out -notmatch 'FAIL\s+\[s4w\]') $r.Out
+    foreach ($case in @(
+        @{ n = 'status'; c = @((S4E), (S4W @{ status = 'archived' })); t = $null; p = "status 'archived'" }
+        @{ n = 'agentsEditRegistry'; c = @((S4E), (S4W)); t = @{ agentsEditRegistry = 'yes' }; p = 'agentsEditRegistry must be true or false' }
+        @{ n = 'enterprise hostAuth'; c = @((S4E @{ gui = @{ hostAuth = 'apiKey' } }), (S4W)); t = $null; p = 'hostAuth must be none or subscription' }
+        @{ n = 'permissions'; c = @((S4E), (S4W @{ permissions = @{ nope = @('x') } })); t = $null; p = 'permissions\.nope' }
+        @{ n = 'gui'; c = @((S4E), (S4W)); t = @{ gui = @{ colour = 'red' } }; p = 'gui\.colour' }
+    )) {
+        S4Reg $case.c $case.t
+        $r = Run 'Test-Dossier.ps1'; $rj = Run 'Test-Dossier.ps1' @('-Json')
+        $f = @(($rj.Out | ConvertFrom-Json).findings)
+        Check "doctor: a bad $($case.n) is a registry FAIL" ($r.Code -eq 1 -and $r.Out -match "FAIL\s+registry: .*$($case.p)" -and $f.Count -eq 1 -and $f[0].level -ceq 'FAIL') "$($r.Out) $($r.Err)"
+    }
+
+    # the registry writer
+    function S4Files { return @(Get-ChildItem -LiteralPath $tmp -Force -Filter '.dossier.json.*' | ForEach-Object Name | Where-Object { $_ -cne '.dossier.json' }) }
+    function S4Names($Node) { return (@($Node.PSObject.Properties | ForEach-Object Name) -join ',') }
+    function S4Refuses([string] $Label, [scriptblock] $Call, [string] $Pattern) {
+        $before = [IO.File]::ReadAllText($regFile); $files = (S4Files) -join '|'
+        $m = ''; try { & $Call | Out-Null } catch { $m = $_.Exception.Message }
+        Check "writer refuses $Label, writing nothing" ($m -match $Pattern -and [IO.File]::ReadAllText($regFile) -ceq $before -and ((S4Files) -join '|') -ceq $files) $m
+    }
+    Get-ChildItem -LiteralPath $tmp -Force -Filter '.dossier.json.*' | Where-Object Name -cne '.dossier.json' | Remove-Item -Force
+    S4Reg @((S4E @{ contacts = @('Product: Jane') }), (S4W @{ name = 'S4W'; status = 'active'; gui = @{ avatars = $false } })) @{ gui = $guiOk; extra = [ordered]@{ big = '__BIG__'; ratio = '__RATIO__' } }
+    [IO.File]::WriteAllText($regFile, ([IO.File]::ReadAllText($regFile).Replace('"__BIG__"', '12345678901234567890').Replace('"__RATIO__"', '1.50')))
+    $text0 = [IO.File]::ReadAllText($regFile)
+    $reg0 = Read-DsrRegistry
+    $e9 = [string][char]0xE9
+    $res = Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes ([ordered]@{ name = "Caf$e9 <A&B>"; status = 'paused'; permissions = [ordered]@{ deny = @('Bash(w:*)') } }) -ExpectedHash $reg0.Hash
+    $text1 = [IO.File]::ReadAllText($regFile)
+    $reg1 = Read-DsrRegistry
+    $w1 = Find-DsrEntry $reg1 's4w'
+    Check 'writer: a firm-side pane edits a no-seat entry, and the registry reads back with the change' ($w1.Name -ceq "Caf$e9 <A&B>" -and $w1.Status -ceq 'paused' -and $w1.Permissions.Deny -ceq 'Bash(w:*)')
+    Check 'writer: returns the new hash, which is the file''s' ($res.Hash -ceq $reg1.Hash -and $res.Key -ceq 's4w' -and $res.Hash -cne $reg0.Hash)
+    Check 'writer: leaves a timestamped .bak with the old text, and no temp file' ($res.Backup -match '\.dossier\.json\.\d{8}-\d{6}-\d{3}\.bak$' -and [IO.File]::ReadAllText($res.Backup) -ceq $text0 -and @(S4Files).Count -eq 1)
+    $j0 = $text0 | ConvertFrom-Json; $j1 = $text1 | ConvertFrom-Json
+    Check 'writer: keeps key order, with a new field appended' ((S4Names $j1) -ceq (S4Names $j0) -and (S4Names $j1.clients[1]) -ceq ((S4Names $j0.clients[1]) + ',permissions') -and (S4Names $j1.gui) -ceq (S4Names $j0.gui))
+    Check 'writer: leaves every other entry and field as it was, numbers and text included' (($j1.clients[0] | ConvertTo-Json -Depth 8) -ceq ($j0.clients[0] | ConvertTo-Json -Depth 8) -and ($j1.gui | ConvertTo-Json -Depth 8) -ceq ($j0.gui | ConvertTo-Json -Depth 8) -and $text1.Contains('12345678901234567890') -and $text1.Contains('1.50') -and $text1.Contains("Caf$e9 <A&B>"))
+    S4Refuses 'a stale hash' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'active' } -ExpectedHash $reg0.Hash } 'changed since it was read'
+    $res2 = Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'active' } -ExpectedHash $res.Hash
+    Check 'writer: a returned hash is the next edit''s expected hash' ((Find-DsrEntry (Read-DsrRegistry) 's4w').Status -ceq 'active' -and @(S4Files).Count -eq 2)
+    $reg2 = Read-DsrRegistry
+    [IO.File]::WriteAllText($regFile, ([IO.File]::ReadAllText($regFile) + "`n"))
+    S4Refuses 'a registry hand-edited since it was read' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $reg2.Hash } 'changed since it was read'
+    $reg2 = Read-DsrRegistry
+    S4Refuses 'a candidate that would not validate' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'archived' } -ExpectedHash $reg2.Hash } "would leave the registry invalid.*status 'archived'"
+    S4Refuses 'a candidate that is invalid through another field' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ root = '~/workspace/clients/s4e/inner' } -ExpectedHash $reg2.Hash } 'would leave the registry invalid.*nest'
+    S4Refuses 'an unknown pane' { Set-DsrRegistryEntry -Pane 'nobody' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $reg2.Hash } "'nobody' is not an entry"
+    S4Refuses 'an unknown entry' { Set-DsrRegistryEntry -Pane 'firm' -Key 'nobody' -Changes @{ status = 'paused' } -ExpectedHash $reg2.Hash } "'nobody' is not an entry"
+    S4Refuses 'no changes' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{} -ExpectedHash $reg2.Hash } 'no changes'
+    S4Refuses 'changes that are not a map' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes 'status' -ExpectedHash $reg2.Hash } 'no changes'
+    S4Refuses 'a change to key' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ key = 's4z' } -ExpectedHash $reg2.Hash } 'may not write key'
+    S4Refuses 'a change to seat' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ seat = 'enterprise' } -ExpectedHash $reg2.Hash } 'may not write seat'
+    foreach ($f in 'root', 'home', 'formerRoots', 'expectEmail', 'expectOrg', 'key', 'seat', 'bogus', 'clientRead') {
+        S4Refuses "an enterprise pane writing $f" { Set-DsrRegistryEntry -Pane 's4e' -Key 's4e' -Changes @{ $f = 'x' } -ExpectedHash $reg2.Hash } "may not write $f"
+    }
+    S4Refuses 'an enterprise pane writing another entry' { Set-DsrRegistryEntry -Pane 's4e' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $reg2.Hash } 'only its own entry'
+    foreach ($f in 'gui', 'status', 'permissions', 'name', 'contacts', 'agentNames') {
+        S4Refuses "a firm-side pane writing $f of an enterprise entry" { Set-DsrRegistryEntry -Pane 'firm' -Key 's4e' -Changes @{ $f = 'x' } -ExpectedHash $reg2.Hash } "may not write $f"
+    }
+    S4Refuses 'an enterprise entry set to apiKey by its own pane (the result would not validate)' { Set-DsrRegistryEntry -Pane 's4e' -Key 's4e' -Changes @{ gui = @{ hostAuth = 'apiKey' } } -ExpectedHash $reg2.Hash } 'would leave the registry invalid.*hostAuth'
+
+    $res3 = Set-DsrRegistryEntry -Pane 's4e' -Key 's4e' -Changes ([ordered]@{ gui = [ordered]@{ hostAuth = 'none'; avatars = $false }; status = 'closed'; permissions = [ordered]@{ ask = @('Bash(e:*)') } }) -ExpectedHash $reg2.Hash
+    $e3 = Find-DsrEntry (Read-DsrRegistry -Scope s4e) 's4e'
+    Check 'writer: the enterprise pane edits its own entry''s allowed fields' ($e3.Gui.HostAuth -ceq 'none' -and -not $e3.Gui.Avatars -and $e3.Status -ceq 'closed' -and $e3.Permissions.Ask -ceq 'Bash(e:*)' -and $e3.ExpectEmail -ceq 'me@s4e.test' -and $e3.Roots.Count -eq 1)
+    $res4 = Set-DsrRegistryEntry -Pane 'firm' -Key 's4e' -Changes ([ordered]@{ expectEmail = 'new@s4e.test'; formerRoots = @('~/workspace/s4e-old') }) -ExpectedHash $res3.Hash
+    $e4 = Find-DsrEntry (Read-DsrRegistry) 's4e'
+    Check 'writer: a firm-side pane edits an enterprise entry''s boundary fields, and nothing else of it changes' ($e4.ExpectEmail -ceq 'new@s4e.test' -and $e4.FormerRoots.Count -eq 1 -and $e4.Status -ceq 'closed' -and $e4.Gui.HostAuth -ceq 'none')
+    $res5 = Set-DsrRegistryEntry -Pane 's4w' -Key 's4w' -Changes @{ permissions = $null; gui = $false } -ExpectedHash $res4.Hash
+    $j5 = [IO.File]::ReadAllText($regFile) | ConvertFrom-Json
+    Check 'writer: a null value removes the field, and gui false is written as false' ($null -eq $j5.clients[1].PSObject.Properties['permissions'] -and $j5.clients[1].gui -eq $false -and -not (Find-DsrEntry (Read-DsrRegistry) 's4w').Gui.Enabled)
+
+    # line endings and a trailing newline are kept
+    $crlf = ([IO.File]::ReadAllText($regFile).TrimEnd() -replace "`r?`n", "`r`n") + "`r`n"
+    [IO.File]::WriteAllText($regFile, $crlf)
+    $h = (Read-DsrRegistry).Hash
+    Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $h | Out-Null
+    $out = [IO.File]::ReadAllText($regFile)
+    Check 'writer: a CRLF file stays CRLF with its trailing newline' (-not ($out -match '(?<!\r)\n') -and $out.EndsWith("`r`n"))
+    [IO.File]::WriteAllText($regFile, $crlf.Replace("`r`n", "`n").TrimEnd())
+    $h = (Read-DsrRegistry).Hash
+    Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'active' } -ExpectedHash $h | Out-Null
+    $out = [IO.File]::ReadAllText($regFile)
+    Check 'writer: an LF file with no trailing newline stays so' ($out -notmatch '\r' -and -not $out.EndsWith("`n"))
+
+    # a registry that doesn't validate can't be edited; a held mutex makes a second writer wait, then refuse
+    $good = [IO.File]::ReadAllText($regFile)
+    [IO.File]::WriteAllText($regFile, $good.Replace('"active"', '"archived"'))
+    $h = Get-DsrTextHash ([IO.File]::ReadAllText($regFile))
+    S4Refuses 'a registry that does not validate' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $h } "registry doesn't validate"
+    [IO.File]::WriteAllText($regFile, $good)
+    $h = (Read-DsrRegistry).Hash
+    $mutexName = 'Global\DossierRegistry-' + (Get-DsrTextHash $regFile.ToLowerInvariant()).Substring(0, 16)
+    $held = "$tmp\s4mutex.held"
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript({ param($n, $f) $m = [Threading.Mutex]::new($false, $n); $null = $m.WaitOne(); [IO.File]::WriteAllText($f, 'held'); Start-Sleep -Seconds 3; $m.ReleaseMutex(); $m.Dispose() }).AddArgument($mutexName).AddArgument($held)
+    $async = $ps.BeginInvoke()
+    for ($i = 0; $i -lt 50 -and -not (Test-Path $held); $i++) { Start-Sleep -Milliseconds 100 }
+    S4Refuses 'a second writer while the registry mutex is held' { Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $h -WaitSeconds 1 } 'another process is writing'
+    $async.AsyncWaitHandle.WaitOne(10000) | Out-Null; $ps.EndInvoke($async); $ps.Dispose()
+    Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'paused' } -ExpectedHash $h | Out-Null
+    Check 'writer: once the mutex is released the edit goes through' ((Find-DsrEntry (Read-DsrRegistry) 's4w').Status -ceq 'paused')
+    $ps = [powershell]::Create()
+    $null = $ps.AddScript({ param($n) $m = [Threading.Mutex]::new($false, $n); $ok = $m.WaitOne(0); if ($ok) { $m.ReleaseMutex() }; $m.Dispose(); $ok }).AddArgument($mutexName)
+    $free = $ps.Invoke(); $ps.Dispose()
+    Check 'writer: releases the mutex after refusing (checked from another runspace)' ($free.Count -eq 1 -and $free[0] -eq $true)
+
+    # the firm entry, and a registry whose clients is a single object
+    $h = (Read-DsrRegistry).Hash
+    $resF = Set-DsrRegistryEntry -Pane 'firm' -Key 'firm' -Changes @{ name = 'Firm S4'; contacts = @('Ops: Sam') } -ExpectedHash $h
+    $jF = [IO.File]::ReadAllText($regFile) | ConvertFrom-Json
+    Check 'writer: a firm entry field change is written' ($jF.firm.name -ceq 'Firm S4' -and $jF.firm.contacts[0] -ceq 'Ops: Sam' -and (Find-DsrEntry (Read-DsrRegistry) 'firm').Name -ceq 'Firm S4')
+    $resF2 = Set-DsrRegistryEntry -Pane 'firm' -Key 'firm' -Changes @{ contacts = $null } -ExpectedHash $resF.Hash
+    $jF = [IO.File]::ReadAllText($regFile) | ConvertFrom-Json
+    Check 'writer: a firm entry field removal is written' ($null -eq $jF.firm.PSObject.Properties['contacts'] -and $jF.firm.name -ceq 'Firm S4')
+    $one = [IO.File]::ReadAllText($regFile) | ConvertFrom-Json
+    $one.clients = $one.clients[1]
+    [IO.File]::WriteAllText($regFile, ($one | ConvertTo-Json -Depth 12))
+    $h = (Read-DsrRegistry).Hash
+    Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'closed' } -ExpectedHash $h | Out-Null
+    Check 'writer: edits an entry when clients is a single object' ((Find-DsrEntry (Read-DsrRegistry) 's4w').Status -ceq 'closed')
+
     Write-Registry @($acme, $widget)
 
     # no raw filesystem call outside the scoped helpers

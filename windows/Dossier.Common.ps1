@@ -205,14 +205,16 @@ function Read-DsrRepos($Raw, [string] $What) {
     })
 }
 
-function Read-DsrRegistry([string] $Scope = 'all') {
+function Read-DsrRegistry([string] $Scope = 'all', $Text = $null) {
     # Returns the registry with paths resolved and one Entries list: the firm first, then
     # products, then clients. Throws a readable message on any problem.
     # An enterprise entry's paths resolve as text, never probing the disk, unless Scope is 'all'
     # or that entry's own key. Callers that need real paths (cc, the guard, the profile) pass nothing.
+    # Text validates registry text that isn't on disk yet (Set-DsrRegistryEntry's candidate); Hash is
+    # the SHA-256 of the text parsed, whichever it came from.
     $path = Get-DsrRegistryPath
-    if (-not (Test-Path -LiteralPath $path)) { throw "no registry at $path (copy dossier.example.json there, or set DOSSIER_CONFIG)" }
-    try { $raw = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+    if ($null -eq $Text -and -not (Test-Path -LiteralPath $path)) { throw "no registry at $path (copy dossier.example.json there, or set DOSSIER_CONFIG)" }
+    try { if ($null -eq $Text) { $Text = [IO.File]::ReadAllText($path) }; $raw = $Text | ConvertFrom-Json }
     catch { throw "cannot parse $path : $($_.Exception.Message)" }
     if ($null -eq $raw) { throw "$path is empty" }
 
@@ -284,6 +286,69 @@ function Read-DsrRegistry([string] $Scope = 'all') {
         }
     }
 
+    $editRegistry = $false
+    if ($null -ne $raw.agentsEditRegistry) {
+        if ($raw.agentsEditRegistry -isnot [bool]) { throw "agentsEditRegistry must be true or false" }
+        $editRegistry = $raw.agentsEditRegistry
+    }
+
+    $gui = [pscustomobject]@{ Enabled = $true; HostAuth = 'none'; Avatars = $true; RetentionDays = $null; OnTop = @(); Terminal = $null; MinClaudeVersion = $null }
+    if ($null -ne $raw.gui) {
+        if ($raw.gui -isnot [System.Management.Automation.PSCustomObject]) { throw "gui must be an object" }
+        foreach ($prop in $raw.gui.PSObject.Properties) {
+            $v = $prop.Value
+            switch -CaseSensitive ($prop.Name) {
+                'enabled' { if ($v -isnot [bool]) { throw "gui.enabled must be true or false" }; $gui.Enabled = $v }
+                'avatars' { if ($v -isnot [bool]) { throw "gui.avatars must be true or false" }; $gui.Avatars = $v }
+                'hostAuth' { if ($v -cnotin @('none', 'subscription', 'apiKey')) { throw "gui.hostAuth must be none, subscription or apiKey, not '$v'" }; $gui.HostAuth = $v }
+                'retentionDays' { if (($v -isnot [int] -and $v -isnot [long]) -or $v -lt 0) { throw "gui.retentionDays must be a whole number of days" }; $gui.RetentionDays = [int]$v }
+                'onTop' { $gui.OnTop = @(foreach ($k in @($v)) { if ($k -isnot [string] -or -not $k) { throw "gui.onTop must list entry keys" }; $k }) }
+                'terminal' { if ($v -cnotin @('wt', 'conhost')) { throw "gui.terminal must be wt or conhost, not '$v'" }; $gui.Terminal = $v }
+                'minClaudeVersion' { if ($v -isnot [string] -or $v -notmatch '^\d+\.\d+\.\d+$') { throw "gui.minClaudeVersion must look like 2.1.331" }; $gui.MinClaudeVersion = $v }
+                default { throw "gui.$($prop.Name) is not a gui field" }
+            }
+        }
+    }
+    function Read-EntryGui($Raw, [string] $Seat, [string] $What) {
+        $out = [pscustomobject]@{ Enabled = $gui.Enabled; HostAuth = $gui.HostAuth; Avatars = $gui.Avatars }
+        if ($null -ne $Raw.gui) {
+            if ($Raw.gui -is [bool]) {
+                if ($Raw.gui) { throw "$What gui must be false or an object" }
+                $out.Enabled = $false
+            } elseif ($Raw.gui -isnot [System.Management.Automation.PSCustomObject]) { throw "$What gui must be false or an object" }
+            else {
+                foreach ($prop in $Raw.gui.PSObject.Properties) {
+                    $v = $prop.Value
+                    switch -CaseSensitive ($prop.Name) {
+                        'hostAuth' { if ($v -cnotin @('none', 'subscription', 'apiKey')) { throw "$What gui.hostAuth must be none, subscription or apiKey, not '$v'" }; $out.HostAuth = $v }
+                        'avatars' { if ($v -isnot [bool]) { throw "$What gui.avatars must be true or false" }; $out.Avatars = $v }
+                        default { throw "$What gui.$($prop.Name) is not an entry gui field; use hostAuth and avatars, or false" }
+                    }
+                }
+            }
+        }
+        if ($Seat -eq 'enterprise' -and $out.HostAuth -cnotin @('none', 'subscription')) { throw "$What is an enterprise seat, so its hostAuth must be none or subscription, not '$($out.HostAuth)'" }
+        return $out
+    }
+    function Read-EntryPermissions($Raw, [string] $What) {
+        $out = [pscustomobject]@{ Allow = @(); Ask = @(); Deny = @() }
+        if ($null -eq $Raw.permissions) { return $out }
+        if ($Raw.permissions -isnot [System.Management.Automation.PSCustomObject]) { throw "$What permissions must be an object with allow, ask and deny" }
+        $names = @{ allow = 'Allow'; ask = 'Ask'; deny = 'Deny' }
+        foreach ($prop in $Raw.permissions.PSObject.Properties) {
+            if ($prop.Name -cnotin @('allow', 'ask', 'deny')) { throw "$What permissions.$($prop.Name) is not a rule list; use allow, ask and deny" }
+            $rules = @(@($prop.Value) | Where-Object { $null -ne $_ })
+            foreach ($r in $rules) { if ($r -isnot [string] -or [string]::IsNullOrWhiteSpace($r)) { throw "$What permissions.$($prop.Name) must list rule strings" } }
+            $out.($names[$prop.Name]) = $rules
+        }
+        return $out
+    }
+    function Read-EntryStatus($Raw, [string] $What) {
+        $s = [string]($Raw.status ?? 'active')
+        if ($s -cnotin @('active', 'paused', 'closed')) { throw "$What status '$s' must be active, paused or closed" }
+        return $s
+    }
+
     if ($null -ne $raw.PSObject.Properties['templates']) { throw "$path has a 'templates' section; templates are now 'products', each with its own home and a clientRead list" }
 
     $entries.Add([pscustomobject]@{
@@ -292,6 +357,7 @@ function Read-DsrRegistry([string] $Scope = 'all') {
         ExpectEmail = [string]$f.expectEmail; ExpectOrg = [string]$f.expectOrg
         Contacts = @(); Status = 'active'; BasedOn = @(); Repos = @(); ClientRead = @(); EnterpriseRead = $false
         AgentRoles = (Read-AgentRoles $f 'firm' 'firm'); AgentNames = (Read-AgentNames $f 'firm' 'firm' 'firm'); SharedPermissions = (Read-SharedPermissions $f 'firm')
+        Permissions = (Read-EntryPermissions $f 'firm'); Gui = (Read-EntryGui $f 'firm' 'firm')
     })
 
     foreach ($p in @($raw.products)) {
@@ -317,10 +383,11 @@ function Read-DsrRegistry([string] $Scope = 'all') {
             Home = $homePath; Roots = @(Resolve-DsrRegistryPath ([string]$p.root) "product '$key' root")
             FormerRoots = @(); HubRoot = $null
             ExpectEmail = [string]($p.expectEmail ?? $f.expectEmail); ExpectOrg = [string]($p.expectOrg ?? $f.expectOrg)
-            Contacts = @(@($p.contacts) | Where-Object { $_ }); Status = [string]($p.status ?? 'active')
+            Contacts = @(@($p.contacts) | Where-Object { $_ }); Status = (Read-EntryStatus $p "product '$key'")
             BasedOn = @(); Repos = @(Read-DsrRepos $p.repos "product '$key'")
             ClientRead = $clientRead; EnterpriseRead = [bool]$p.enterpriseRead
             AgentRoles = (Read-AgentRoles $p 'product' "product '$key'"); AgentNames = (Read-AgentNames $p 'product' 'firm' "product '$key'"); SharedPermissions = (Read-SharedPermissions $p "product '$key'")
+            Permissions = (Read-EntryPermissions $p "product '$key'"); Gui = (Read-EntryGui $p 'firm' "product '$key'")
         })
     }
 
@@ -346,9 +413,10 @@ function Read-DsrRegistry([string] $Scope = 'all') {
             FormerRoots = @(@($c.formerRoots) | Where-Object { $_ } | ForEach-Object { Resolve-DsrRegistryPath ([string]$_) "client '$key' formerRoots" -Text:$asText })
             HubRoot = $null
             ExpectEmail = [string]$c.expectEmail; ExpectOrg = [string]$c.expectOrg
-            Contacts = @(@($c.contacts) | Where-Object { $_ }); Status = [string]($c.status ?? 'active')
+            Contacts = @(@($c.contacts) | Where-Object { $_ }); Status = (Read-EntryStatus $c "client '$key'")
             BasedOn = $basedOn; Repos = @(Read-DsrRepos $c.repos "client '$key'"); ClientRead = @(); EnterpriseRead = $false
             AgentRoles = (Read-AgentRoles $c 'client' "client '$key'"); AgentNames = (Read-AgentNames $c 'client' ([string]$c.seat) "client '$key'"); SharedPermissions = (Read-SharedPermissions $c "client '$key'")
+            Permissions = (Read-EntryPermissions $c "client '$key'"); Gui = (Read-EntryGui $c ([string]$c.seat) "client '$key'")
         })
     }
 
@@ -385,7 +453,10 @@ function Read-DsrRegistry([string] $Scope = 'all') {
 
     return [pscustomobject]@{
         Path          = $path
+        Hash          = (Get-DsrTextHash $Text)
         Scope         = $Scope
+        Gui           = $gui
+        AgentsEditRegistry = $editRegistry
         WorkspaceRoot = $workspace
         PersonalRules = if ($raw.personalRules) { Resolve-DsrRegistryPath ([string]$raw.personalRules) 'personalRules' } else { $null }
         SharedSkills  = @(@($raw.sharedSkills) | Where-Object { $_ } | ForEach-Object { [string]$_ })
@@ -393,6 +464,76 @@ function Read-DsrRegistry([string] $Scope = 'all') {
         Permissions   = $perms
         Entries       = $entries.ToArray()
         Raw           = $raw
+    }
+}
+
+# Who may write which fields of an entry through Set-DsrRegistryEntry (CONSOLE.md D7). key and seat are
+# never written here. An enterprise entry's boundary fields belong to the firm side and every other field
+# to the enterprise pane, which writes its own entry only; any other entry takes every other field.
+$script:DsrBoundaryFields = @('root', 'home', 'formerRoots', 'expectEmail', 'expectOrg')
+$script:DsrEnterpriseOwnFields = @('name', 'contacts', 'status', 'gui', 'permissions', 'agentNames', 'agentRoles', 'sharedPermissions', 'basedOn', 'repos')
+
+# The registry writer (CONSOLE.md 2.2): $Pane is the key of the pane calling, $Changes maps fields of entry
+# $Key to new values (a $null value removes the field), $ExpectedHash is the registry's Hash from the
+# Read-DsrRegistry the edit began with. Refuses, writing nothing, when the file has changed since, when the
+# pane may not write a field, or when the result wouldn't read back. Returns { Key, Fields, Hash, Backup }.
+function Set-DsrRegistryEntry([string] $Pane, [string] $Key, $Changes, [string] $ExpectedHash, [int] $WaitSeconds = 10) {
+    $path = Get-DsrRegistryPath
+    $mutex = [Threading.Mutex]::new($false, 'Global\DossierRegistry-' + (Get-DsrTextHash $path.ToLowerInvariant()).Substring(0, 16))
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne([TimeSpan]::FromSeconds($WaitSeconds)) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw "Refused: another process is writing the registry; try again." }
+        if (-not (Test-Path -LiteralPath $path)) { throw "Refused: no registry at $path." }
+        $text = [IO.File]::ReadAllText($path)
+        if ((Get-DsrTextHash $text) -ine $ExpectedHash) { throw "Refused: $path changed since it was read; read it again and redo the edit." }
+
+        try { $cur = Read-DsrRegistry -Scope 'firm' -Text $text } catch { throw "Refused: the registry doesn't validate: $($_.Exception.Message)" }
+        $paneEntry = Find-DsrEntry $cur $Pane; $target = Find-DsrEntry $cur $Key
+        if (-not $paneEntry -or $paneEntry.Key -cne $Pane) { throw "Refused: '$Pane' is not an entry in the registry." }
+        if (-not $target -or $target.Key -cne $Key) { throw "Refused: '$Key' is not an entry in the registry." }
+        if ($Changes -isnot [System.Collections.IDictionary] -or -not $Changes.Count) { throw "Refused: no changes given." }
+        $fromEnterprise = $paneEntry.Seat -eq 'enterprise'
+        if ($fromEnterprise -and $target.Key -cne $paneEntry.Key) { throw "Refused: the '$Pane' pane may write only its own entry." }
+        $allowed = if ($target.Seat -ne 'enterprise') { $null } elseif ($fromEnterprise) { $script:DsrEnterpriseOwnFields } else { $script:DsrBoundaryFields }
+        $bad = @($Changes.Keys | Where-Object { $_ -cin @('key', 'seat') -or ($null -ne $allowed -and $_ -cnotin $allowed) })
+        if ($bad.Count) { throw "Refused: the '$Pane' pane may not write $($bad -join ', ') of '$Key'." }
+
+        $root = [Text.Json.Nodes.JsonNode]::Parse($text, $null, [Text.Json.JsonDocumentOptions]@{ CommentHandling = 'Skip'; AllowTrailingCommas = $true })
+        $node = $null
+        if ($target.Kind -eq 'firm') { $node = $root['firm'] }
+        else {
+            $list = $root[$(if ($target.Kind -eq 'product') { 'products' } else { 'clients' })]
+            if ($list -is [Text.Json.Nodes.JsonObject]) { $list = , $list }
+            foreach ($n in $list) { if ($null -eq $node -and $n -is [Text.Json.Nodes.JsonObject] -and [string]$n['key'] -ceq $Key) { $node = $n } }
+        }
+        if ($null -eq $node) { throw "Refused: '$Key' has no object in the registry." }
+        foreach ($k in $Changes.Keys) {
+            if ($null -eq $Changes[$k]) { $null = $node.Remove($k) }
+            else { $node[$k] = [Text.Json.Nodes.JsonNode]::Parse((ConvertTo-Json -InputObject $Changes[$k] -Depth 10 -Compress)) }
+        }
+        $opts = [Text.Json.JsonSerializerOptions]::new()
+        $opts.WriteIndented = $true
+        $opts.Encoder = [Text.Encodings.Web.JavaScriptEncoder]::UnsafeRelaxedJsonEscaping
+        $eol = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+        $next = $root.ToJsonString($opts).Replace("`r`n", "`n").Replace("`n", $eol) + $(if ($text -match '\n\z') { $eol } else { '' })
+
+        $scope = if ($fromEnterprise) { $Pane } else { 'firm' }
+        try { $null = Read-DsrRegistry -Scope $scope -Text $next } catch { throw "Refused: the edit would leave the registry invalid: $($_.Exception.Message)" }
+
+        $tmp = "$path.$([guid]::NewGuid().ToString('N')).tmp"
+        $bak = '{0}.{1:yyyyMMdd-HHmmss-fff}.bak' -f $path, (Get-Date)
+        try {
+            [IO.File]::WriteAllText($tmp, $next, [Text.UTF8Encoding]::new($false))
+            [IO.File]::Replace($tmp, $path, $bak)
+        } catch {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+            throw
+        }
+        return [pscustomobject]@{ Key = $Key; Fields = @($Changes.Keys); Hash = (Get-DsrTextHash $next); Backup = $bak }
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
 }
 
@@ -813,8 +954,12 @@ function Get-DsrDeniedPaths($Reg, $Entry) {
     #   firm home and state file. A client reading a product (Test-DsrProductReadable) instead
     #   gets Edit denied on its root and Read denied on everything outside clientRead.
     #   An enterprise client's own home: Edit-only on dossier-gui\bin, trusted.json and accepted\.
+    #   Every home: Edit-only on the registry, except a firm-account home when agentsEditRegistry is
+    #   on (an enterprise home keeps it); every home but the firm's: Edit-only on the roster folder.
     $out = New-Object System.Collections.Generic.List[object]
     function Add([string] $Path, [bool] $IsFile = $false, [bool] $EditOnly = $false) { $out.Add(@{ Path = $Path; IsFile = $IsFile; EditOnly = $EditOnly }) }
+    if ($Entry.Seat -eq 'enterprise' -or -not $Reg.AgentsEditRegistry) { Add $Reg.Path $true $true }
+    if ($Entry.Kind -ne 'firm' -and $Reg.Agents) { Add $Reg.Agents.Source $false $true }
     if ($Entry.Seat -eq 'enterprise') {
         $pin = Get-DsrPinDir $Entry
         Add (Join-Path $pin 'bin') $false $true; Add (Join-Path $pin 'trusted.json') $true $true; Add (Join-Path $pin 'accepted') $false $true

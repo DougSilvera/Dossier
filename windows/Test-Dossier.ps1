@@ -14,7 +14,8 @@
 #
 # FAIL  a home logged in to the wrong account; a home that links into another home; a CLAUDE.md
 #       above a client or product root (it would load into every session there); missing deny
-#       rules (including product folders added since the last Sync) or guard hooks, or a guard
+#       rules (including product folders added since the last Sync, the registry and the roster,
+#       and the entry's own permissions.deny) or guard hooks, or a guard
 #       hook whose matcher doesn't cover what it guards; an enterprise root readable from the
 #       firm home; one entry's memory or transcripts stored in another entry's home; a client
 #       repo forked from a product repo clients can't read in full.
@@ -85,7 +86,7 @@ foreach ($e in $scopeEntries) {
     $s = $null
     if (Test-DsrScoped $settingsFile) { try { $s = (Read-DsrScoped $settingsFile) | ConvertFrom-Json -AsHashtable } catch { Report 'FAIL' "$tag $settingsFile doesn't parse" } }
     $deny = @(); if ($s -and $s.permissions -and $s.permissions.deny) { $deny = @($s.permissions.deny) }
-    $missing = @(Get-DsrDenyRules $reg $e | Where-Object { $_ -notin $deny })
+    $missing = @(@(Get-DsrDenyRules $reg $e) + @($e.Permissions.Deny) | Where-Object { $_ -notin $deny })
     if ($missing.Count) {
         $changed = @(Get-DsrProducts $reg | Where-Object { $pr = ConvertTo-DsrRulePath $_.Roots[0]; @($missing | Where-Object { $_ -like "Read($pr/*" }).Count } | ForEach-Object Key)
         $hint = if ($changed.Count) { " (product $($changed -join ', ') changed on disk since the last Sync; clients can read the new items until Sync-Dossier -Apply)" } else { '' }

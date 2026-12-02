@@ -13,7 +13,10 @@
 #     permissions.allow rules, unless the entry sets sharedPermissions: false. Only rules this
 #     script added before (tracked in <home>\dossier.managed.json) are ever removed; a shared
 #     rule the home already had stays the user's. Ask rules it added before shared ask rules
-#     were retired are removed.
+#     were retired are removed. The entry's own permissions { allow, ask, deny } go to that
+#     home only and are tracked the same way. Every home also gets Edit-only denies on the
+#     registry (not a firm-account home when agentsEditRegistry is true) and, outside the
+#     firm home, on the roster folder.
 #   - its home's settings.json has the dossier-statusline.ps1 status line (unless the home has
 #     a statusLine of its own) and subagentPromptCacheTtl "1h" (unless the home set its own).
 #   - its home's CLAUDE.md is the personal rules file, if the registry names one. A CLAUDE.md
@@ -231,10 +234,12 @@ function Sync-Settings($Entry) {
         if ($m) { foreach ($k in @($old.Keys)) { $old[$k] = @($m[$k] | Where-Object { $_ }) } }
     }
 
-    $deny = @(Get-DsrDenyRules $reg $Entry)
+    $computedDeny = @(Get-DsrDenyRules $reg $Entry)
+    $deny = @($computedDeny) + @($Entry.Permissions.Deny | Where-Object { $_ -notin $computedDeny } | Select-Object -Unique)
     $dirs = @(Get-DsrReadableRoots $reg $Entry | ForEach-Object { $_.Replace('\', '/') })
     $allow = @()
     if ($Entry.SharedPermissions) { $allow = @($reg.Permissions.Allow) }
+    $allow = @($allow) + @($Entry.Permissions.Allow | Where-Object { $_ -notin $allow } | Select-Object -Unique)
 
     # The lead agent runs as the home's main session through the 'agent' setting. Only an
     # 'agent' value this script set is ever removed.
@@ -245,7 +250,7 @@ function Sync-Settings($Entry) {
 
     if (-not $s.Contains('permissions') -or $null -eq $s.permissions) { $s.permissions = [ordered]@{} }
     $claimed = @{}
-    foreach ($pair in @(@('deny', $deny), @('additionalDirectories', $dirs), @('allow', $allow), @('ask', @()))) {
+    foreach ($pair in @(@('deny', $deny), @('additionalDirectories', $dirs), @('allow', $allow), @('ask', @($Entry.Permissions.Ask | Select-Object -Unique)))) {
         $name = $pair[0]; $want = @($pair[1])
         $cur = @(); if ($s.permissions.Contains($name)) { $cur = @($s.permissions[$name] | Where-Object { $null -ne $_ }) }
         # A shared rule the home already had by hand stays the user's, so Sync never removes it.
@@ -284,8 +289,9 @@ function Sync-Settings($Entry) {
     if ($ownTtl) { $s.subagentPromptCacheTtl = '1h' }
 
     $after = $s | ConvertTo-Json -Depth 32
-    $m = [ordered]@{ deny = $deny; additionalDirectories = $dirs }
+    $m = [ordered]@{ deny = @($computedDeny) + @($claimed.deny | Where-Object { $_ -in $Entry.Permissions.Deny -and $_ -notin $computedDeny }); additionalDirectories = $dirs }
     if ($claimed.allow.Count) { $m.allow = $claimed.allow }
+    if ($claimed.ask.Count) { $m.ask = $claimed.ask }
     if ($lead) { $m.agent = $lead }
     if ($ownTtl) { $m.subagentPromptCacheTtl = '1h' }
     $managed = $m | ConvertTo-Json -Depth 4
