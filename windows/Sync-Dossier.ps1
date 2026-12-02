@@ -21,8 +21,11 @@
 #     a statusLine of its own) and subagentPromptCacheTtl "1h" (unless the home set its own).
 #   - its home's CLAUDE.md is the personal rules file, if the registry names one. A CLAUDE.md
 #     this script didn't write is left alone and reported.
+#   - every home has an agents folder, created first (empty when the registry has no agents).
 #   - client and product homes link the registry's sharedSkills from ~/.claude\skills, and
-#     nothing else.
+#     nothing else. An enterprise home gets copies instead, from ~/.claude\skills (from accepted\ when
+#     pinned), each with a .dossier-copy marker naming its folder; only a folder whose marker names
+#     itself is replaced or removed.
 # Plus the hub CLAUDE.md (generated section only) and a CLAUDE.md stub in each client and product
 # root that lacks one. Close Claude Code sessions in a home before applying to it.
 #
@@ -154,6 +157,7 @@ function Sync-ProductStatus($Entry) {
 function Sync-Agents($Entry) {
     if (Test-DsrSharesFirmAgents $Entry) { Sync-AgentsLink $Entry; return }
     $dir = Join-Path $Entry.Home 'agents'
+    Ensure-Dir $dir
     $want = @(Get-DsrEntryAgents $reg $Entry)
     if ($script:pinRun) { foreach ($a in $want) { $a.Source = Join-Path (Get-DsrAcceptedDir $Entry) "agents\$($a.Name).md" } }
     $keep = @()
@@ -168,7 +172,9 @@ function Sync-Agents($Entry) {
     }
     if (Test-DsrScoped $dir) {
         foreach ($f in @(Get-DsrScopedChildren $dir -Filter '*.md' -File)) {
-            if ($f.FullName -notin $keep -and (Read-DsrScoped $f.FullName).Contains($script:DsrAgentMarker)) {
+            if ($f.FullName -in $keep) { continue }
+            $text = Read-DsrScoped $f.FullName
+            if ($text.Contains($script:DsrAgentMarker) -and (Get-DsrAgentFrontmatter $text)['name'] -ceq $f.BaseName) {
                 Step "remove $($f.FullName) (no longer in this home's roles)" { Remove-DsrScoped $f.FullName } $f.FullName
             }
         }
@@ -181,7 +187,8 @@ function Sync-AgentsLink($Entry) {
     $item = Get-DsrScopedItem $dir
     $isOurLink = $item -and $item.LinkType -and (Test-DsrScopedSamePath ([string]@($item.Target)[0]) $target)
     if (-not $reg.Agents) {
-        if ($isOurLink) { Step "unlink $dir (no agents in the registry)" { Remove-DsrScoped $dir -Link } $dir }
+        if ($isOurLink) { Step "replace $dir with an empty folder (no agents in the registry)" { Remove-DsrScoped $dir -Link; New-DsrScopedDir $dir } $dir }
+        elseif (-not $item) { Ensure-Dir $dir }
         return
     }
     if ($isOurLink) { return }
@@ -322,17 +329,20 @@ function Sync-SharedSkills($Entry) {
     $live = Join-Path (Get-DsrDefaultHome) 'skills'
     $src = if ($script:pinRun) { Join-Path (Get-DsrAcceptedDir $Entry) 'skills' } else { $live }
     $dst = Join-Path $Entry.Home 'skills'
+    $copies = $Entry.Seat -eq 'enterprise'
     foreach ($name in $reg.SharedSkills) {
         $s = Join-Path $src $name; $d = Join-Path $dst $name
         if (-not (Test-DsrScoped $s)) { Skip 'link' $d "shared skill source $s doesn't exist"; Write-Host "  warn  shared skill $s doesn't exist"; continue }
-        if ($script:pinRun) {
+        if ($copies) {
             $i = Get-DsrScopedItem $d
-            if ($i -and -not $i.LinkType -and -not (Test-DsrScoped (Join-Path $d $script:DsrSkillMarker) Leaf)) { Skip 'copy' $d 'not written by dossier'; Write-Host "  skip  $d was not written by dossier; move it away, then run Sync again"; continue }
+            if ($i -and -not $i.LinkType -and -not (Test-DsrSkillCopy $d)) { Skip 'copy' $d 'not written by dossier for this folder'; Write-Host "  skip  $d was not written by dossier for this folder; move it away, then run Sync again"; continue }
             $want = Get-DsrScopedTreeHash $s
             if ($i -and -not $i.LinkType -and (Get-DsrScopedTreeHash $d) -ceq $want) { continue }
             Step "copy $s -> $d" {
+                if ((Get-DsrScopedTreeHash $s) -cne $want) { throw "$s changed since it was planned; nothing further was written. Preview again." }
                 if ($i -and $i.LinkType) { Remove-DsrScoped $d -Link } elseif ($i) { Remove-DsrScoped $d -Recurse }
                 New-DsrScopedDir $dst; Copy-DsrScopedTree $s $d
+                if ((Get-DsrScopedTreeHash $d) -cne $want) { throw "$d differs from what was planned after the copy ($s changed meanwhile?). Preview again." }
             } $d -Content $want
         }
         elseif (-not (Test-DsrScoped $d)) { Step "link $d -> $s" { New-DsrScopedDir $dst; New-DsrScopedJunction $d $s } $d -Content $s }
@@ -344,7 +354,7 @@ function Sync-SharedSkills($Entry) {
                 $t = [string]@($i.Target)[0]
                 if (-not ((Test-DsrUnder $t $src) -or ($script:pinRun -and (Test-DsrUnder $t $live)))) { continue }
                 Step "unlink $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Link } $i.FullName
-            } elseif ($script:pinRun -and $i.PSIsContainer -and (Test-DsrScoped (Join-Path $i.FullName $script:DsrSkillMarker) Leaf)) {
+            } elseif ($copies -and $i.PSIsContainer -and (Test-DsrSkillCopy $i.FullName)) {
                 Step "remove $($i.FullName) (no longer in sharedSkills)" { Remove-DsrScoped $i.FullName -Recurse } $i.FullName
             }
         }
@@ -412,10 +422,10 @@ function Invoke-Plan {
             Skip 'write' $e.Home 'enterprise seat, Claude session'
             Write-Host '  skip  (settings and CLAUDE.md for the new home)'; continue
         }
+        Sync-Agents $e
         Sync-Settings $e
         Sync-HomeClaudeMd $e
         Sync-SharedSkills $e
-        Sync-Agents $e
         if ($e.Kind -ne 'firm') {
             $md = Join-Path $e.Roots[0] 'CLAUDE.md'
             if (-not (Test-DsrScoped $md)) { $t = Expand-Template "$($e.Kind).CLAUDE.md" $e; Step "create $md from template" { Write-DsrScoped $md $t } $md -Content $t }
@@ -451,7 +461,8 @@ if ($PlanHash) {
     if ($now -ine $PlanHash) { Write-DsrErr "Refused: the plan changed since it was previewed (hash $now, expected $PlanHash). Nothing was written; preview again."; exit 1 }
 }
 if ($script:defer -and $Apply) {
-    if ($env:DOSSIER_TEST_INJECT_AFTER_CHECK -and $reg.PersonalRules -and $env:DOSSIER_TEST_INJECT_AFTER_CHECK -ceq $reg.PersonalRules) { Write-DsrScoped $reg.PersonalRules ((Read-DsrScoped $reg.PersonalRules) + "Injected.`n") -NoBackup }
+    $inj = $env:DOSSIER_TEST_INJECT_AFTER_CHECK
+    if ($inj -and (($reg.PersonalRules -and $inj -ceq $reg.PersonalRules) -or ($script:pinRun -and (Test-DsrUnder $inj (Get-DsrAcceptedDir $script:pinRun))))) { Write-DsrScoped $inj ((Read-DsrScoped $inj) + "Injected.`n") -NoBackup }
     foreach ($t in $script:todo) {
         try { $null = $t.Do.InvokeWithContext($null, $t.Vars) } catch { Write-DsrErr "Failed: $($t.What): $($_.Exception.InnerException?.Message ?? $_.Exception.Message)"; exit 1 }
         Write-Host "  done  $($t.What)"

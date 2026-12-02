@@ -101,27 +101,10 @@ try {
 
     if (-not (Test-Path -LiteralPath $entry.Home)) { Write-DsrErr "[cc] $($entry.Home) doesn't exist. Run Sync-Dossier.ps1 -Apply."; exit 1 }
 
-    $problems = New-Object System.Collections.Generic.List[string]
     $id = Read-DsrIdentity $entry.Home
-    if ($id.Status -eq 'ok') {
-        Write-DsrErr "[cc] $($entry.Key): $($id.Email) - $via"
-        if ((Test-DsrIdentityMatches $entry $id) -eq $false) { $problems.Add("$($entry.Home) is logged in as $($id.Email), expected $(Get-DsrExpectText $entry). Run /logout, then /login.") }
-    } else {
-        Write-DsrErr "[cc] $($entry.Key): not logged in yet - $via. Run /login, as $(Get-DsrExpectText $entry)."
-    }
-
-    $homeEnv = @{}
-    $settingsFile = Join-Path $entry.Home 'settings.json'
-    if (Test-Path -LiteralPath $settingsFile) {
-        try { $se = ([IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json -AsHashtable).env; if ($se) { $homeEnv = $se } } catch { }
-    }
-    foreach ($v in @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX')) {
-        $where = @()
-        if ([Environment]::GetEnvironmentVariable($v)) { $where += 'this shell' }
-        if ($homeEnv.Contains($v) -and $homeEnv[$v]) { $where += "$settingsFile env" }
-        if ($where) { $problems.Add("$v is set in $($where -join ' and '); requests may not go to '$($entry.Key)'s subscription login.") }
-    }
-    foreach ($p in $problems) {
+    if ($id.Status -eq 'ok') { Write-DsrErr "[cc] $($entry.Key): $($id.Email) - $via" }
+    else { Write-DsrErr "[cc] $($entry.Key): not logged in yet - $via. Run /login, as $(Get-DsrExpectText $entry)." }
+    foreach ($p in @(Test-DsrLaunchable $entry)) {
         if ($entry.Seat -eq 'enterprise' -and -not $override) { Write-DsrErr "[cc] refused: $p '$($entry.Key)' is an enterprise seat. Fix it, or pass --dossier-override."; exit 1 }
         Write-DsrErr "[cc] WARNING: $p"
     }

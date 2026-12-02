@@ -1509,7 +1509,7 @@ try {
     # no agents in the registry: Dossier's links go
     Write-Registry @($acmeB, $widget, $betaOne, $gamma) -Products @($prod, $core)
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
-    Check 'removing the agents section removes the links' (-not (Test-Path "$wHome\agents") -and (Test-Path "$fHome\agents\mine.md"))
+    Check 'removing the agents section turns the links into empty folders' ((Test-Path "$wHome\agents" -PathType Container) -and -not (Get-Item -LiteralPath "$wHome\agents" -Force).LinkType -and (Test-Path "$fHome\agents\mine.md"))
 
     # --- scope: -Scope on Sync, Test and Import, the scope guard, text paths for enterprise entries
     $core = [ordered]@{ key = 'coreprod'; name = 'Core'; root = '~/workspace/products/coreprod'; clientRead = @('docs') }
@@ -2021,7 +2021,7 @@ try {
             [IO.File]::WriteAllText("$tmp\trace-doctor.ps1", $traced)
             $r = RunExe 'pwsh' (@('-NoProfile', '-File', "$tmp\trace-doctor.ps1") + $a) $tmp
             $touched = @(Get-Content -LiteralPath $log | Where-Object { $_ -and ($_.StartsWith($aHome, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($aRoot, [StringComparison]::OrdinalIgnoreCase)) } | Where-Object { $_ -notin $allowedPin })
-            Check "pin: the all doctor touches nothing under the pinned home or root but its link status and trusted.json ($($a -join ' '))" ($r.Code -eq 0 -and $touched.Count -eq 0 -and (Test-Path -LiteralPath $log)) "$($touched -join ' | ') $($r.Out) $($r.Err)"
+            Check "pin: the all doctor touches nothing under the pinned home or root but its link status and trusted.json ($($a -join ' '))" ($r.Code -eq 0 -and $touched.Count -eq 0 -and (Test-Path -LiteralPath $log) -and (@(Get-Content -LiteralPath $log) -contains "$pinDir\trusted.json")) "$($touched -join ' | ') $($r.Out) $($r.Err)"
         }
         Write-Registry @($acme, (With $widget @{ repos = @(@{ remote = $src2; dir = 'pin-app' }) }))
         $r = Run 'Import-Dossier.ps1' @('-Key', 'widgetco', '-Apply')
@@ -2159,7 +2159,7 @@ try {
     [IO.File]::WriteAllText("$liveSk2\SKILL.md", 'LIVE sk2')
     New-Item -ItemType Junction -Path "$aHome\skills\sk2" -Target $liveSk2 | Out-Null
     New-Item -ItemType Directory -Path "$aHome\skills\old", "$aHome\skills\own" -Force | Out-Null
-    [IO.File]::WriteAllText("$aHome\skills\old\SKILL.md", 'dropped'); [IO.File]::WriteAllText("$aHome\skills\old\$script:DsrSkillMarker", '')
+    [IO.File]::WriteAllText("$aHome\skills\old\SKILL.md", 'dropped'); [IO.File]::WriteAllText("$aHome\skills\old\$script:DsrSkillMarker", 'old')
     [IO.File]::WriteAllText("$aHome\skills\own\SKILL.md", 'the user''s own')
     $denied = @($roster, "$tmp\.claude\skills", $livePersonal)
     try {
@@ -2187,6 +2187,15 @@ try {
     Check 'accepted: editing the shared skill in the home leaves accepted\ alone' ((Get-Content -Raw "$acc\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill' -and -not (Test-Path "$acc\skills\sk1\extra.txt"))
     $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
     Check 'accepted: the next run restores the copy from accepted\' ($r.Code -eq 0 -and (Get-Content -Raw "$aHome\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill' -and -not (Test-Path "$aHome\skills\sk1\extra.txt") -and (Get-Content -Raw "$acc\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill') "$($r.Out) $($r.Err)"
+
+    [IO.File]::WriteAllText("$acc\skills\sk1\SKILL.md", 'ACCEPTED skill 3')
+    $env:DOSSIER_TEST_INJECT_AFTER_CHECK = "$acc\skills\sk1\SKILL.md"
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Remove-Item Env:\DOSSIER_TEST_INJECT_AFTER_CHECK
+    Check 'accepted: a skill that changes in accepted\ after the plan is refused at apply, exit 1, the home copy untouched' ($r.Code -eq 1 -and $r.Err -match 'Failed: copy \S+ -> \S+sk1: .*changed since it was planned' -and (Get-Content -Raw "$aHome\skills\sk1\SKILL.md") -ceq 'ACCEPTED skill') "$($r.Out) $($r.Err)"
+    [IO.File]::WriteAllText("$acc\skills\sk1\SKILL.md", 'ACCEPTED skill')
+    $r = PinRun 'Sync-Dossier.ps1' @('-Scope', 'acme', '-Apply')
+    Check 'accepted: with accepted\ back as it was, the next run is in sync' ($r.Code -eq 0 -and $r.Out -match 'In sync\.') "$($r.Out) $($r.Err)"
 
     $r = PinRun 'Test-Dossier.ps1' @('-Scope', 'acme')
     Check 'accepted: the doctor from the pinned copy compares agent copies with accepted\, not the roster' ($r.Out -match 'ok\s+\[acme\] agents: bob' -and $r.Out -notmatch 'agents out of date') $r.Out
@@ -2550,6 +2559,168 @@ try {
     $h = (Read-DsrRegistry).Hash
     Set-DsrRegistryEntry -Pane 'firm' -Key 's4w' -Changes @{ status = 'closed' } -ExpectedHash $h | Out-Null
     Check 'writer: edits an entry when clients is a single object' ((Find-DsrEntry (Read-DsrRegistry) 's4w').Status -ceq 'closed')
+
+    Write-Registry @($acme, $widget)
+
+    # --- S5: launch checks, the claude binary, enterprise skill copies, the agents folder
+    $s5e = [ordered]@{ key = 's5e'; name = 'S5E'; root = '~/workspace/clients/s5e'; seat = 'enterprise'; expectEmail = 'me@s5e.test' }
+    $s5w = Client @{ key = 's5w'; root = '~/workspace/clients/s5w'; expectEmail = 'me@firm.test' }
+    $s5eHome = "$tmp\.claude-homes\s5e"; $s5wHome = "$tmp\.claude-homes\s5w"
+    $liveSk = "$tmp\.claude\skills\s5sk"; $liveSk2 = "$tmp\.claude\skills\s5sk2"
+    foreach ($d in $liveSk, $liveSk2) { New-Item -ItemType Directory -Path $d -Force | Out-Null; [IO.File]::WriteAllText("$d\SKILL.md", 'S5 live one') }
+    New-Item -ItemType Directory -Path "$liveSk\sub" -Force | Out-Null; [IO.File]::WriteAllText("$liveSk\sub\x.md", 'nested')
+
+    # the agents folder: every home has one, with or without agents in the registry
+    Write-Registry @($s5e, $s5w) -Agents $team
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'agents folder: a firm-account home with agents is linked, as before' ($r.Code -eq 0 -and (Get-Item -LiteralPath "$s5wHome\agents" -Force).LinkType -and (Get-Item -LiteralPath "$s5eHome\agents" -Force).PSIsContainer) "$($r.Out) $($r.Err)"
+    Write-Registry @($s5e, $s5w)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $fw = Get-Item -LiteralPath "$s5wHome\agents" -Force
+    Check 'agents folder: with no agents, a firm-account home''s link becomes an empty real folder' ($r.Code -eq 0 -and $fw.PSIsContainer -and -not $fw.LinkType -and @(Get-ChildItem -LiteralPath $fw.FullName -Force).Count -eq 0) "$($r.Out) $($r.Err)"
+    Check 'agents folder: with no agents, the enterprise home and the firm home keep an agents folder' ((Get-Item -LiteralPath "$s5eHome\agents" -Force).PSIsContainer -and -not (Get-Item -LiteralPath "$s5eHome\agents" -Force).LinkType -and (Test-Path -LiteralPath "$tmp\.claude\agents" -PathType Container)) $r.Out
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'agents folder: a second run is in sync' ($r.Out -match 'In sync\.') $r.Out
+    Write-Registry @($s5e, $s5w) -Agents $team
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'agents folder: agents back in the registry, the empty folder becomes the link again' ($r.Code -eq 0 -and (Get-Item -LiteralPath "$s5wHome\agents" -Force).LinkType -and (Test-Path "$s5wHome\agents\rae.md")) "$($r.Out) $($r.Err)"
+    $inst = @(Get-ChildItem -LiteralPath "$s5eHome\agents" -Filter '*.md' -File -Force | Select-Object -First 1)
+    Check 'agent cleanup: the enterprise home has an installed agent to copy' ($inst.Count -eq 1)
+    [IO.File]::WriteAllText("$s5eHome\agents\renamed-copy.md", [IO.File]::ReadAllText($inst[0].FullName))
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'agent cleanup: a marked file whose name: is not its file name is left alone' ($r.Code -eq 0 -and (Test-Path -LiteralPath "$s5eHome\agents\renamed-copy.md") -and (Test-Path -LiteralPath $inst[0].FullName)) "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath "$s5eHome\agents" -Recurse -Force
+    Remove-Item -LiteralPath "$s5wHome\agents" -Recurse -Force
+    Write-Registry @($s5e, $s5w)
+    $r = Run 'Sync-Dossier.ps1' @('-Scope', 's5e', '-Apply')
+    Check 'agents folder: a scope creates it in its own home only' ($r.Code -eq 0 -and (Test-Path -LiteralPath "$s5eHome\agents" -PathType Container) -and -not (Test-Path -LiteralPath "$s5wHome\agents")) "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'agents folder: the whole run then creates the other' ($r.Code -eq 0 -and (Test-Path -LiteralPath "$s5wHome\agents" -PathType Container)) "$($r.Out) $($r.Err)"
+
+    # launch checks
+    Set-Login "$s5eHome\.claude.json" 'me@s5e.test'; Set-Login "$s5wHome\.claude.json" 'me@firm.test'
+    $x = Read-DsrRegistry; $le = Find-DsrEntry $x 's5e'; $lw = Find-DsrEntry $x 's5w'
+    Check 'launchable: a right login and a clean environment give no problems, for either seat' (@(Test-DsrLaunchable $le).Count -eq 0 -and @(Test-DsrLaunchable $lw).Count -eq 0)
+    Check 'launchable: it takes no override' (-not (Get-Command Test-DsrLaunchable).Parameters.ContainsKey('Override'))
+    $sFile = "$s5eHome\settings.json"; $sText = [IO.File]::ReadAllText($sFile)
+    $env:CLAUDE_BIN = $stub
+    foreach ($v in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX') {
+        [Environment]::SetEnvironmentVariable($v, '1')
+        $p = @(Test-DsrLaunchable $le); $p2 = @(Test-DsrLaunchable $lw)
+        Check "launchable: $v in the shell is one problem, for either seat" ($p.Count -eq 1 -and $p[0] -match "^$v is set in this shell;" -and $p2.Count -eq 1)
+        Clear-Stub
+        $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
+        Check "cc: $v in the shell refuses an enterprise seat" ($r.Code -eq 1 -and $r.Err -match "refused: $v is set in this shell" -and -not (Test-Path "$tmp\stub.out")) $r.Err
+        $r = Run 'Invoke-Dossier.ps1' @('--dossier-override') "$ws\clients\s5e"
+        Check "cc: --dossier-override starts an enterprise seat with $v set, as a warning" ($r.Code -eq 7 -and $r.Err -match "WARNING: $v is set") $r.Err
+        $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5w"
+        Check "cc: $v in the shell only warns for another seat" ($r.Code -eq 7 -and $r.Err -match "WARNING: $v is set in this shell") $r.Err
+        [Environment]::SetEnvironmentVariable($v, $null)
+        $s = $sText | ConvertFrom-Json -AsHashtable; $s.env = @{ $v = '1' }
+        [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
+        $p = @(Test-DsrLaunchable $le)
+        Check "launchable: $v in the home's settings is one problem, and not for the other home" ($p.Count -eq 1 -and $p[0] -match "^$v is set in \S+settings\.json env;" -and @(Test-DsrLaunchable $lw).Count -eq 0) ($p -join '|')
+        $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
+        Check "cc: $v in the home's settings refuses an enterprise seat" ($r.Code -eq 1 -and $r.Err -match "refused: $v is set in") $r.Err
+        [IO.File]::WriteAllText($sFile, $sText)
+    }
+    [Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', '1')
+    $s = $sText | ConvertFrom-Json -AsHashtable; $s.env = @{ ANTHROPIC_API_KEY = '1' }; [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
+    $p = @(Test-DsrLaunchable $le)
+    Check 'launchable: a variable in the shell and in settings is one problem naming both' ($p.Count -eq 1 -and $p[0] -match 'this shell and \S+settings\.json env;')
+    Remove-Item Env:\ANTHROPIC_API_KEY
+    $s.env = @{ ANTHROPIC_API_KEY = '' }; [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
+    Check 'launchable: an empty value in settings is no problem' (@(Test-DsrLaunchable $le).Count -eq 0)
+    [IO.File]::WriteAllText($sFile, '{ not json')
+    Check 'launchable: unreadable settings are no problem and no error' (@(Test-DsrLaunchable $le).Count -eq 0)
+    [IO.File]::WriteAllText($sFile, $sText)
+    Set-Login "$s5eHome\.claude.json" 'me@firm.test'
+    $p = @(Test-DsrLaunchable $le)
+    Check 'launchable: a login that is not the expected one is one problem' ($p.Count -eq 1 -and $p[0] -match 'is logged in as me@firm\.test, expected me@s5e\.test\. Run /logout, then /login\.') ($p -join '|')
+    $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
+    Check 'cc: a wrong login refuses an enterprise seat' ($r.Code -eq 1 -and $r.Err -match 'refused: .*logged in as me@firm\.test') $r.Err
+    $r = Run 'Invoke-Dossier.ps1' @('--dossier-override') "$ws\clients\s5e"
+    Check 'cc: --dossier-override starts it with a wrong login, with the problem as a warning' ($r.Code -eq 7 -and $r.Err -match 'WARNING: .*logged in as me@firm\.test') $r.Err
+    Set-Login "$s5wHome\.claude.json" 'me@s5e.test'
+    $p = @(Test-DsrLaunchable $lw); $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5w"
+    Check 'launchable: another seat gets the same problem, and cc only warns' ($p.Count -eq 1 -and $r.Code -eq 7 -and $r.Err -match 'WARNING: .*logged in as me@s5e\.test') $r.Err
+    Remove-Item "$s5eHome\.claude.json", "$s5wHome\.claude.json"
+    Check 'launchable: a home not logged in yet is no problem' (@(Test-DsrLaunchable $le).Count -eq 0)
+    Remove-Item Env:\CLAUDE_BIN; Clear-Stub
+
+    # the claude binary
+    $oldPath = $env:PATH
+    $cb = "$tmp\clbin"; $pkgBin = "$cb\node_modules\@anthropic-ai\claude-code\bin"
+    New-Item -ItemType Directory -Path $pkgBin -Force | Out-Null
+    [IO.File]::WriteAllText("$cb\claude.cmd", "@exit /b 0`r`n"); [IO.File]::WriteAllText("$pkgBin\claude.exe", 'not an exe')
+    [IO.File]::WriteAllText("$cb\node_modules\@anthropic-ai\claude-code\package.json", '{ "name": "@anthropic-ai/claude-code", "version": "2.1.400" }')
+    try {
+        $env:PATH = "$cb;$oldPath"
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: a .cmd shim resolves to the exe behind it, with its version' ($c.Shim -ieq "$cb\claude.cmd" -and $c.Path -ieq "$pkgBin\claude.exe" -and $c.Version -eq [version]'2.1.400' -and -not $c.BelowMin -and -not $c.Problem) ($c | Out-String)
+        $c = Get-DsrClaudeExe '2.1.400'
+        Check 'claude exe: the minimum itself is not below it' (-not $c.BelowMin)
+        $c = Get-DsrClaudeExe '2.2.0'
+        Check 'claude exe: a version below the minimum is reported, not thrown' ($c.BelowMin -and $c.Version -eq [version]'2.1.400' -and $c.Path -ieq "$pkgBin\claude.exe")
+        $c = Get-DsrClaudeExe
+        Check 'claude exe: no minimum is never below it' (-not $c.BelowMin -and $c.Version)
+        [IO.File]::WriteAllText("$cb\node_modules\@anthropic-ai\claude-code\package.json", '{ "name": "x" }')
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: an exe whose version can''t be read gives a problem and no throw' ($c.Path -ieq "$pkgBin\claude.exe" -and -not $c.Version -and $c.Problem -and -not $c.BelowMin) ($c | Out-String)
+        Remove-Item "$pkgBin\claude.exe"
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: a shim with no exe behind it gives a problem and no path' (-not $c.Path -and $c.Shim -ieq "$cb\claude.cmd" -and $c.Problem -match 'no claude\.exe behind') ($c | Out-String)
+        $direct = "$tmp\cldirect"; New-Item -ItemType Directory -Path $direct | Out-Null
+        Copy-Item (Join-Path $env:SystemRoot 'System32\whoami.exe') "$direct\claude.exe"
+        $env:PATH = "$direct;$oldPath"
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: an exe on PATH is used as it is, and an answer with no version is a problem, not a throw' ($c.Path -ieq "$direct\claude.exe" -and -not $c.Version -and $c.Problem -match 'read a version') ($c | Out-String)
+        $env:PATH = ((($oldPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'claude.cmd')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'claude.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'claude')) }) -join ';')
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: nothing on PATH gives a problem and no throw' (-not $c.Path -and -not $c.Shim -and $c.Problem -match 'not found on PATH') ($c | Out-String)
+    } finally { $env:PATH = $oldPath }
+
+    # enterprise shared skills are copies, with or without a pin
+    New-Item -ItemType Directory -Path "$s5eHome\skills" -Force | Out-Null
+    New-Item -ItemType Junction -Path "$s5eHome\skills\s5sk" -Target $liveSk | Out-Null
+    New-Item -ItemType Junction -Path "$s5eHome\skills\s5sk2" -Target $liveSk2 | Out-Null
+    foreach ($n in 'goner', 'variant', 'emptymark', 'mine') { New-Item -ItemType Directory -Path "$s5eHome\skills\$n" -Force | Out-Null; [IO.File]::WriteAllText("$s5eHome\skills\$n\SKILL.md", $n) }
+    [IO.File]::WriteAllText("$s5eHome\skills\goner\$script:DsrSkillMarker", 'goner')
+    [IO.File]::WriteAllText("$s5eHome\skills\variant\$script:DsrSkillMarker", 'goner')
+    [IO.File]::WriteAllText("$s5eHome\skills\emptymark\$script:DsrSkillMarker", '')
+    Write-Registry @($s5e, $s5w) -Shared @('s5sk', 's5sk2')
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $k1 = Get-Item -LiteralPath "$s5eHome\skills\s5sk" -Force; $k2 = Get-Item -LiteralPath "$s5eHome\skills\s5sk2" -Force
+    Check 'skills: an unpinned enterprise home replaces a link Sync made with a copy of the live skill' ($r.Code -eq 0 -and -not $k1.LinkType -and -not $k2.LinkType -and (Get-Content -Raw "$s5eHome\skills\s5sk\SKILL.md") -ceq 'S5 live one' -and (Get-Content -Raw "$s5eHome\skills\s5sk\sub\x.md") -ceq 'nested' -and (Get-Content -Raw "$liveSk\SKILL.md") -ceq 'S5 live one') "$($r.Out) $($r.Err)"
+    Check 'skills: the marker holds the folder name' ((Get-Content -Raw "$s5eHome\skills\s5sk\$script:DsrSkillMarker").Trim() -ceq 's5sk' -and (Get-Content -Raw "$s5eHome\skills\s5sk2\$script:DsrSkillMarker").Trim() -ceq 's5sk2')
+    Check 'skills: a firm-account home keeps its junctions' ((Get-Item -LiteralPath "$s5wHome\skills\s5sk" -Force).LinkType -and (Get-Item -LiteralPath "$s5wHome\skills\s5sk2" -Force).LinkType)
+    Check 'skills: a copy marked for another folder is neither replaced nor removed' ((Get-Content -Raw "$s5eHome\skills\variant\SKILL.md") -ceq 'variant' -and $r.Out -notmatch 'remove \S+variant')
+    Check 'skills: a copy marked for its own folder and no longer shared is removed' (-not (Test-Path -LiteralPath "$s5eHome\skills\goner") -and $r.Out -match 'remove \S+goner')
+    Check 'skills: unmarked folders and folders with an empty marker are left alone' ((Get-Content -Raw "$s5eHome\skills\mine\SKILL.md") -ceq 'mine' -and (Get-Content -Raw "$s5eHome\skills\emptymark\SKILL.md") -ceq 'emptymark')
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'skills: a second run is in sync' ($r.Out -match 'In sync\.') $r.Out
+    [IO.File]::WriteAllText("$liveSk\SKILL.md", 'S5 live two')
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'skills: a changed live skill is copied again' ($r.Code -eq 0 -and (Get-Content -Raw "$s5eHome\skills\s5sk\SKILL.md") -ceq 'S5 live two' -and (Get-Content -Raw "$s5eHome\skills\s5sk\$script:DsrSkillMarker").Trim() -ceq 's5sk') "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath "$s5eHome\skills\s5sk2" -Recurse -Force
+    New-Item -ItemType Directory -Path "$s5eHome\skills\s5sk2" | Out-Null; [IO.File]::WriteAllText("$s5eHome\skills\s5sk2\SKILL.md", 'users own'); [IO.File]::WriteAllText("$s5eHome\skills\s5sk2\$script:DsrSkillMarker", 's5sk')
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-Json')
+    $j = J $r
+    Check 'skills: a registered name whose marker names another folder is skipped with a warning, left as it is' ((Get-Content -Raw "$s5eHome\skills\s5sk2\SKILL.md") -ceq 'users own' -and $r.Err -match 'skip\s+\S+s5sk2 was not written by dossier for this folder' -and @($j.skipped | Where-Object { $_.action -ceq 'copy' -and $_.path -ceq "$s5eHome\skills\s5sk2" }).Count -eq 1) "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath "$s5eHome\skills\s5sk2" -Recurse -Force
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'skills: once it is moved away the copy is made' ((Get-Content -Raw "$s5eHome\skills\s5sk2\SKILL.md") -ceq 'S5 live one') "$($r.Out) $($r.Err)"
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 's5e')
+    Check 'doctor: copies in an unpinned enterprise home are no warning' ($r.Out -notmatch 'dossier copy' -and $r.Out -notmatch 'is a link') $r.Out
+    Remove-Item -LiteralPath "$s5eHome\skills\s5sk2" -Recurse -Force
+    New-Item -ItemType Junction -Path "$s5eHome\skills\s5sk2" -Target $liveSk2 | Out-Null
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 's5e')
+    Check 'doctor: a shared skill that is a link in an enterprise home is a warning' ($r.Out -match 'WARN\s+\[s5e\] shared skill \S+s5sk2 is a link; an enterprise home keeps copies') $r.Out
+    New-Item -ItemType Directory -Path "$s5wHome\skills\stray" -Force | Out-Null; [IO.File]::WriteAllText("$s5wHome\skills\stray\$script:DsrSkillMarker", 'stray')
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'doctor: a marked copy in a home with no trusted.json is a warning' ($r.Out -match 'WARN\s+\[s5w\] \S+stray is a dossier copy, but this home has no trusted\.json') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-Scope', 's5w')
+    Check 'doctor: Sync leaves that copy alone' ($r.Code -eq 0 -and (Test-Path -LiteralPath "$s5wHome\skills\stray\$script:DsrSkillMarker")) "$($r.Out) $($r.Err)"
 
     Write-Registry @($acme, $widget)
 

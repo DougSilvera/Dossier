@@ -20,7 +20,8 @@
 #       firm home; one entry's memory or transcripts stored in another entry's home; a client
 #       repo forked from a product repo clients can't read in full.
 # WARN  a home not logged in yet; missing shared allow rules; folders under the workspace in no
-#       registered root; an enterprise client based on a product that doesn't allow enterprise
+#       registered root; a shared skill that is still a link in an enterprise home; a marked skill copy in
+#       a non-enterprise home with no trusted.json; an enterprise client based on a product that doesn't allow enterprise
 #       reads; registered repos not cloned yet; a based-on client with no product status; a fork
 #       that shares no commit with its product repo; leftover claude-multi-account-kit wiring.
 
@@ -124,6 +125,13 @@ foreach ($e in $scopeEntries) {
     }
     if ($stale.Count) { Report 'WARN' "$tag agents out of date: $($stale -join ', ') (Sync-Dossier -Apply)" }
     elseif ($agents.Count -and -not (Test-DsrSharesFirmAgents $e)) { Report 'ok' "$tag agents: $(($agents | ForEach-Object { "$($_.Name) ($($_.Role))" }) -join ', ')" }
+    $skillsDir = Join-Path $e.Home 'skills'
+    if (Test-DsrScoped $skillsDir Container) {
+        foreach ($k in @(Get-DsrScopedChildren $skillsDir -Quiet | Where-Object PSIsContainer)) {
+            if ($e.Seat -eq 'enterprise') { if ($k.LinkType -and $k.Name -in $reg.SharedSkills) { Report 'WARN' "$tag shared skill $($k.FullName) is a link; an enterprise home keeps copies (Sync-Dossier -Apply)" } }
+            elseif (-not $k.LinkType -and (Test-DsrScoped (Join-Path $k.FullName $script:DsrSkillMarker) Leaf) -and -not (Test-DsrScoped (Join-Path (Get-DsrPinDir $e) 'trusted.json') Leaf)) { Report 'WARN' "$tag $($k.FullName) is a dossier copy, but this home has no trusted.json; Sync leaves it alone, so it won't follow its source" }
+        }
+    }
     $lead = @($agents | Where-Object Role -eq 'lead' | ForEach-Object Name) | Select-Object -First 1
     if ($lead -and (-not $s -or $s.agent -ne $lead)) { Report 'WARN' "$tag main session should run as '$lead', but $settingsFile doesn't set it (Sync-Dossier -Apply)" }
     if ($e.Kind -eq 'firm' -and $s -and $s.permissions -and $s.permissions.additionalDirectories) {

@@ -879,7 +879,13 @@ function Copy-DsrScopedTree([string] $From, [string] $To) {
         New-Item -ItemType Directory -Path (Split-Path $dst -Parent) -Force | Out-Null
         Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
     }
-    [IO.File]::WriteAllText((Join-Path $To $script:DsrSkillMarker), '')
+    [IO.File]::WriteAllText((Join-Path $To $script:DsrSkillMarker), (Split-Path $To -Leaf))
+}
+
+# True only when the marker names this very folder: a copy made from it under another name carries the marker along.
+function Test-DsrSkillCopy([string] $Dir) {
+    $m = Join-Path $Dir $script:DsrSkillMarker
+    return ((Test-DsrScoped $m Leaf) -and ([IO.File]::ReadAllText($m).Trim() -ieq (Split-Path $Dir -Leaf)))
 }
 
 function Read-DsrScoped([string] $Path) { Assert-DsrInScope $Path; return [IO.File]::ReadAllText($Path) }
@@ -945,6 +951,57 @@ function Test-DsrIdentityMatches($Entry, $Identity) {
 }
 
 function Get-DsrExpectText($Entry) { return (@($Entry.ExpectEmail, $Entry.ExpectOrg | Where-Object { $_ }) -join ' / ') }
+
+$script:DsrProviderVars = @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX')
+
+# The problems that would send a launch to the wrong account or terms, as strings; none means launchable.
+# No override here: an enterprise seat's caller decides what a problem means. A home that isn't logged in yet is no problem.
+function Test-DsrLaunchable($Entry) {
+    $problems = New-Object System.Collections.Generic.List[string]
+    $id = Read-DsrIdentity $Entry.Home
+    if ($id.Status -eq 'ok' -and (Test-DsrIdentityMatches $Entry $id) -eq $false) { $problems.Add("$($Entry.Home) is logged in as $($id.Email), expected $(Get-DsrExpectText $Entry). Run /logout, then /login.") }
+    $homeEnv = @{}
+    $settingsFile = Join-Path $Entry.Home 'settings.json'
+    if (Test-Path -LiteralPath $settingsFile) {
+        try { $se = ([IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json -AsHashtable).env; if ($se) { $homeEnv = $se } } catch { }
+    }
+    foreach ($v in $script:DsrProviderVars) {
+        $where = @()
+        if ([Environment]::GetEnvironmentVariable($v)) { $where += 'this shell' }
+        if ($homeEnv.Contains($v) -and $homeEnv[$v]) { $where += "$settingsFile env" }
+        if ($where) { $problems.Add("$v is set in $($where -join ' and '); requests may not go to '$($Entry.Key)'s subscription login.") }
+    }
+    return $problems.ToArray()
+}
+
+# Resolves `claude` on PATH, through an npm .cmd shim, to the real claude.exe and reads its version.
+# Never throws: Problem says why Path or Version is empty, and BelowMin is $true when Version is under $MinVersion.
+function Get-DsrClaudeExe([string] $MinVersion = '') {
+    $r = [pscustomobject]@{ Shim = $null; Path = $null; Version = $null; BelowMin = $false; Problem = $null }
+    try {
+        $cmd = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $cmd) { $r.Problem = 'claude not found on PATH'; return $r }
+        $r.Shim = $cmd.Source
+        $exe = if ($cmd.Source -match '\.exe$') { $cmd.Source } else { Join-Path (Split-Path $cmd.Source -Parent) 'node_modules\@anthropic-ai\claude-code\bin\claude.exe' }
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { $r.Problem = "no claude.exe behind $($cmd.Source)"; return $r }
+        $r.Path = $exe
+        $pkg = Join-Path (Split-Path $exe -Parent) '..\package.json'
+        $text = ''
+        if ($cmd.Source -notmatch '\.exe$' -and (Test-Path -LiteralPath $pkg -PathType Leaf)) { $text = [string](([IO.File]::ReadAllText($pkg) | ConvertFrom-Json).version) }
+        else {
+            $psi = [Diagnostics.ProcessStartInfo]::new($exe); $psi.ArgumentList.Add('--version')
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+            $p = [Diagnostics.Process]::Start($psi)
+            $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
+            if ($p.WaitForExit(10000)) { $text = $out.Result } else { $p.Kill(); $r.Problem = "$exe --version did not answer" }
+        }
+        $m = [regex]::Match($text, '\d+\.\d+\.\d+')
+        if (-not $m.Success) { if (-not $r.Problem) { $r.Problem = "couldn't read a version for $exe" }; return $r }
+        $r.Version = [version]$m.Value
+        if ($MinVersion -and $r.Version -lt [version]$MinVersion) { $r.BelowMin = $true }
+    } catch { $r.Problem = $_.Exception.Message }
+    return $r
+}
 
 function Get-DsrDeniedPaths($Reg, $Entry) {
     # What a home must not read or edit, as @{ Path; IsFile; EditOnly }.
