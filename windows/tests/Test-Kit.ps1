@@ -648,6 +648,11 @@ try {
     Check 'shell guard: a client reads its own root' ($r.Out -eq '') $r.Out
     $r = Shell "cat $ws\anything" $ws "$tmp\no-such-home"
     Check 'shell guard: a home without settings lets commands through' ($r.Code -eq 0 -and $r.Out -eq '') $r.Out
+    $monitorIn = { param($cmd) @{ session_id = 's'; cwd = $ws; permission_mode = 'default'; hook_event_name = 'PreToolUse'; tool_name = 'Bash'; tool_input = @{ command = $cmd; description = 'watch' }; tool_use_id = 't' } | ConvertTo-Json -Depth 4 }
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $monitorIn "tail -f $acmeFile"))
+    Check 'shell guard: a Monitor command (Bash-shaped input with a description) naming a denied path is denied' ($r.Code -eq 0 -and $r.Out -match '"permissionDecision":"deny"') "$($r.Out) $($r.Err)"
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $monitorIn 'echo hello-monitor'))
+    Check 'shell guard: a harmless Monitor command passes' ($r.Code -eq 0 -and $r.Out -eq '') "$($r.Out) $($r.Err)"
 
     # deletes: silent inside the workspace, ask outside it or when a target is unknown, deny still wins
     $hubDir = "$ws\hub"
@@ -1190,6 +1195,27 @@ try {
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor: other loose items under the workspace still WARN' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+1 item\(s\) under .*: stray' -and $d.Out -notmatch 'beside the client roots') $d.Out
     Remove-Item "$ws\stray"
+
+    # Claude Code version floor for Monitor coverage
+    $oldPathD = $env:PATH
+    $dcb = "$tmp\dclbin"; $dpkg = "$dcb\node_modules\@anthropic-ai\claude-code"
+    New-Item -ItemType Directory -Path "$dpkg\bin" -Force | Out-Null
+    [IO.File]::WriteAllText("$dcb\claude.cmd", "@exit /b 0`r`n"); [IO.File]::WriteAllText("$dpkg\bin\claude.exe", 'not an exe')
+    try {
+        $env:PATH = "$dcb;$oldPathD"
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.313" }')
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: Claude Code older than 2.1.314 is a WARN, not a FAIL' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+Claude Code 2\.1\.313 is older than 2\.1\.314.*Monitor') $d.Out
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.314" }')
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: Claude Code 2.1.314 itself is fine' ($d.Code -eq 0 -and $d.Out -notmatch 'older than 2\.1\.314') $d.Out
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "name": "x" }')
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: a Claude Code version that can''t be read is ok, not a FAIL' ($d.Code -eq 0 -and $d.Out -match 'ok\s+Claude Code version not read' -and $d.Out -notmatch 'WARN\s+Claude Code') $d.Out
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.313" }')
+        $d = Run 'Test-Dossier.ps1' @('-Scope', 'widgetco')
+        Check 'doctor: a key scope does not check the Claude Code version' ($d.Out -notmatch 'Claude Code') $d.Out
+    } finally { $env:PATH = $oldPathD }
 
     # homes folders (B20)
     New-Item -ItemType Directory -Path "$tmp\.claude-homes\gone" -Force | Out-Null

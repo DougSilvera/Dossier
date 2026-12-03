@@ -1,6 +1,6 @@
 # Dossier
 
-Status: in use since 2026-11. 1363 tests in `windows/tests/Test-Kit.ps1`.
+Status: in use since 2026-11. 1369 tests in `windows/tests/Test-Kit.ps1`.
 
 ## Problem
 
@@ -103,6 +103,7 @@ Enforcement, strongest first:
 - **Product folders added since the last Sync.** See "Drift" under Products. The doctor catches them; nothing blocks them in between.
 - **Writes the shell guard can't recognize.** For a product path a client may read, the shell guard blocks commands that look like writes (common write cmdlets and commands, `>` redirects, `sed -i`, git commands that change files or history) and name it or run from inside it. Anything else that writes gets past it.
 - **Shell guard false positives on prose.** It reads the whole command text, so text that merely contains a word like `find` or `tree` can trip the recursive-search check, as can prose with `**bold**` or a regex like `\*\*S5` (read as a wildcard from a folder that holds a denied one). Quoted search patterns and the body of a quoted-marker heredoc that an interpreter runs (`python - <<'EOF'`) are exempt. A command that redefines `python` first (a function, alias or hash entry) can still run that body as something else; the guard doesn't track redefinitions, so this is a known gap. A recursive flag glued to a word holding `$`, braces, brackets, parentheses, a comma or a quote is read as a flag; one glued to a plain name (`Sync-Dossier.ps1`) is not. A `cat` heredoc, an unquoted marker, a heredoc to any other command, and text in the command line itself are not exempt; write long text with the file tools. Text a script writes into a `.sh` or other file that a later command runs isn't followed.
+- **Monitor commands and WebSocket watches.** Claude Code 2.1.314 and later runs a `Bash`-matcher hook on shell commands started with the Monitor tool and sends it ordinary Bash input (`tool_name` `Bash`, `tool_input.command`), so the shell guard checks them like any Bash command; the existing `Bash|PowerShell` matcher needs no change. Older versions skip the hook for Monitor, and the doctor WARNs when the installed `claude` is older than 2.1.314. A WebSocket watch has no shell command, so the shell guard's Bash-matcher hook doesn't run for it; only permission rules govern it.
 - **Deny rules through links.** `cc` and the guard resolve links; whether Claude Code's own deny-rule matching does is untested. Open client work by its real path.
 
 ## Usage limits

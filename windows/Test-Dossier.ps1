@@ -23,7 +23,7 @@
 #       home), that no entry registers (firm scope and all; names only, nothing inside a home is
 #       read; the firm home, profile, workspace, roots and drive roots are never scanned as such
 #       folders, and a home or client root sitting in one gets a WARN).
-# WARN  a home not logged in yet; missing shared allow rules; a missing or out-of-date status line
+# WARN  Claude Code older than 2.1.314 (it does not run the shell guard on Monitor commands); a home not logged in yet; missing shared allow rules; a missing or out-of-date status line
 #       or subagent cache TTL; other folders under the workspace in no registered root; a former
 #       root (formerRoots) still on disk; a shared skill that is still a link in an enterprise
 #       home; a marked skill copy in a non-enterprise home with no trusted.json; an enterprise
@@ -282,6 +282,12 @@ if ($wide) {
         $stray = @(Get-DsrScopedChildren $pp -Directory -Quiet | Where-Object { $n = Join-Path $form $_.Name; -not @($registered | Where-Object { [string]::Equals($_, $n, [StringComparison]::OrdinalIgnoreCase) }).Count } | ForEach-Object Name)
         if ($stray.Count) { Report 'FAIL' "$($stray.Count) folder(s) in $pp that no entry registers as its home (a removed entry's leftover home still holds credentials and transcripts): $(($stray | Select-Object -First 12) -join ', ')$(if ($stray.Count -gt 12) { ', ...' })" }
     }
+}
+
+if ($wide) {
+    $cl = Get-DsrClaudeExe '2.1.314'
+    if ($cl.BelowMin) { Report 'WARN' "Claude Code $($cl.Version) is older than 2.1.314, which doesn't run the shell guard on Monitor commands (update claude)" }
+    elseif (-not $cl.Version) { Report 'ok' "Claude Code version not read ($($cl.Problem)); can't tell whether the shell guard sees Monitor commands (needs 2.1.314)" }
 }
 
 $kit = Join-Path (Get-DsrUserHome) '.claude-accounts.json'
