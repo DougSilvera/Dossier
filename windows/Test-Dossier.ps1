@@ -22,8 +22,9 @@
 #       or a folder in a homes folder (the parent of a non-firm home), that no entry registers (firm
 #       scope and all; names only, nothing inside a home is read; the firm home, profile, workspace
 #       and roots are never scanned as homes folders, and a home sitting in one gets a WARN).
-# WARN  a home not logged in yet; missing shared allow rules; other folders under the workspace in no
-#       registered root; a shared skill that is still a link in an enterprise home; a marked skill copy in
+# WARN  a home not logged in yet; missing shared allow rules; a missing or out-of-date status line or
+#       subagent cache TTL; other folders under the workspace in no
+#       registered root; a former root (formerRoots) still on disk; a shared skill that is still a link in an enterprise home; a marked skill copy in
 #       a non-enterprise home with no trusted.json; an enterprise client based on a product that doesn't allow enterprise
 #       reads; registered repos not cloned yet; a based-on client with no product status; a fork
 #       that shares no commit with its product repo; leftover claude-multi-account-kit wiring.
@@ -108,6 +109,21 @@ foreach ($e in $scopeEntries) {
     if (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1')) { Report 'FAIL' "$tag shell guard hook not wired in $settingsFile" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1' $shellTools)) { Report 'FAIL' "$tag shell guard hook in $settingsFile has a matcher that skips Bash or PowerShell, so those commands go unchecked (Sync-Dossier -Apply)" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' "dossier-shellguard.ps1`" -WorkspaceRoot `"$($reg.WorkspaceRoot.Replace('\', '/'))`"" $shellTools)) { Report 'WARN' "$tag shell guard hook doesn't pass -WorkspaceRoot $($reg.WorkspaceRoot), so every delete asks (Sync-Dossier -Apply)" }
+
+    $isMap = $s -is [System.Collections.IDictionary]
+    $sl = if ($isMap -and $s.Contains('statusLine')) { $s.statusLine } else { $null }
+    if ($null -eq $sl) { Report 'WARN' "$tag no statusLine in $settingsFile, so no limits.json for this home (Sync-Dossier -Apply)" }
+    elseif ($sl -isnot [System.Collections.IDictionary] -or [string]$sl.command -notlike '*dossier-statusline.ps1*') { Report 'ok' "$tag statusLine is your own; Sync leaves it, and no limits.json is written for this home" }
+    elseif ($sl.type -ne 'command' -or $sl.refreshInterval -ne 30) { Report 'WARN' "$tag statusLine in $settingsFile isn't dossier's current form (Sync-Dossier -Apply)" }
+    else { Report 'ok' "$tag status line in place" }
+    $ttl = if ($isMap -and $s.Contains('subagentPromptCacheTtl')) { $s.subagentPromptCacheTtl } else { $null }
+    $tracked = ''
+    $managedFile = Join-Path $e.Home 'dossier.managed.json'
+    if (Test-DsrScoped $managedFile) { try { $tracked = [string]((Read-DsrScoped $managedFile) | ConvertFrom-Json -AsHashtable).subagentPromptCacheTtl } catch { } }
+    if ($ttl -ceq '1h') { Report 'ok' "$tag subagent prompt cache TTL is 1h" }
+    elseif ($null -eq $ttl) { Report 'WARN' "$tag subagentPromptCacheTtl isn't set in $settingsFile (Sync-Dossier -Apply)" }
+    elseif ($tracked -and "$ttl" -ceq $tracked) { Report 'WARN' "$tag subagentPromptCacheTtl is '$ttl', not '1h' (Sync-Dossier -Apply)" }
+    else { Report 'ok' "$tag subagentPromptCacheTtl is your own value ('$ttl'); Sync leaves it" }
 
     $agents = @(Get-DsrEntryAgents $reg $e)
     $stale = @()
@@ -210,8 +226,8 @@ if ($wide -and (Test-DsrScoped $reg.WorkspaceRoot)) {
             $x = $i.FullName
             if (@($roots | Where-Object { Test-DsrUnder $x $_ }).Count) { continue }
             if (@($homes | Where-Object { [string]::Equals($x, $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
-            if (@($former | Where-Object { Test-DsrUnder $x $_ }).Count) { $stale += [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x); continue }
             if ($i.PSIsContainer -and -not $i.LinkType -and @($roots | Where-Object { Test-DsrUnder $_ $x }).Count) { $scan.Enqueue($x); continue }
+            if (@($former | Where-Object { [string]::Equals($x, $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $stale += [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x); continue }
             $rel = [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x)
             if (@($clientParents | Where-Object { [string]::Equals((Split-Path $x -Parent), $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $strays += $rel } else { $loose += $rel }
         }

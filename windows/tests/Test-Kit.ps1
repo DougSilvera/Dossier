@@ -10,7 +10,6 @@
 param([string] $ScratchRoot, [string[]] $Section, [switch] $ListSections, [switch] $Serial)
 
 $sectionNames = @(Select-String -LiteralPath $PSCommandPath -Pattern "^    if \(Section '(.+)'\) \{$" | ForEach-Object { $_.Matches[0].Groups[1].Value })
-if ($ListSections) { $sectionNames; return }
 function Find-Section([string] $Text) {
     $hit = @($sectionNames | Where-Object { $_ -eq $Text })
     if (-not $hit) { $hit = @($sectionNames | Where-Object { $_.StartsWith($Text, [StringComparison]::OrdinalIgnoreCase) }) }
@@ -31,6 +30,10 @@ $sectionNeeds = @{
     'a pinned run reads' = $null
     'S5:' = $null
 }
+foreach ($name in @($sectionNeeds.Keys) + @($sectionNeeds.Values | ForEach-Object { $_ } | Where-Object { $_ })) {
+    if (@(Find-Section $name).Count -ne 1) { throw "`$sectionNeeds names '$name', which matches $(@(Find-Section $name).Count) sections, not one. Sections: $($sectionNames -join '; ')" }
+}
+if ($ListSections) { $sectionNames; return }
 $wanted = $null
 if ($Section) {
     $wanted = [Collections.Generic.List[string]]::new()
@@ -306,6 +309,9 @@ try {
         Check "status line survives stdin '$bad'" ($r.Code -eq 0 -and $r.Out -eq '5h -- | 7d -- | ctx --' -and [IO.File]::ReadAllText("$slHome\dossier-gui\limits.json") -eq $before) "[$($r.Out)] $($r.Err)"
     }
     Check 'no temp files are left behind' (@(Get-ChildItem "$slHome\dossier-gui").Count -eq 1)
+    [IO.File]::WriteAllText("$slHome\dossier-gui\limits.tmp", 'left by a killed run')
+    $r = Run 'dossier-statusline.ps1' @() $tmp $full
+    Check 'a temp file left by a killed run is overwritten by the next run, not left to pile up' ($r.Code -eq 0 -and @(Get-ChildItem "$slHome\dossier-gui").Count -eq 1 -and (Read-Json "$slHome\dossier-gui\limits.json").session_id -eq 's1') "$($r.Err) $(@(Get-ChildItem "$slHome\dossier-gui").Name)"
     Remove-Item Env:\CLAUDE_CONFIG_DIR
     $r = Run 'dossier-statusline.ps1' @() $tmp $full
     Check 'with no CLAUDE_CONFIG_DIR it writes to ~/.claude' ($r.Code -eq 0 -and (Read-Json "$tmp\.claude\dossier-gui\limits.json").session_id -eq 's1')
@@ -1109,6 +1115,11 @@ try {
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor: a formerRoots folder still on disk is a WARN, not a leftover-root FAIL' ($d.Out -match 'WARN\s+1 former root\(s\) still exist: clients\\acme-old' -and $d.Out -notmatch 'beside the client roots') $d.Out
     Remove-Item "$ws\clients\acme-old"
+    Write-Registry @($acme, $widget, (Client @{ key = 'vv'; root = '~/workspace/clients/w/v2'; formerRoots = @('~/workspace/clients/w') }))
+    New-Item -ItemType Directory -Path "$ws\clients\w\v2", "$ws\clients\w\leftover" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a former root that holds the entry''s live root is entered, and a leftover beside that root still fails' ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+1 item\(s\) beside the client roots.*clients\\w\\leftover' -and $d.Out -notmatch 'former root') $d.Out
+    Remove-Item -Recurse "$ws\clients\w"
     Write-Registry @($acme, $widget, (Client @{ key = 'top'; root = '~/workspace/top' }))
     New-Item -ItemType Directory -Path "$ws\loosey" -Force | Out-Null
     $d = Run 'Test-Dossier.ps1'
@@ -1156,6 +1167,22 @@ try {
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", $orig)
     $d = Run 'Test-Dossier.ps1'
     Check 'doctor is quiet about a wired -WorkspaceRoot' ($d.Out -notmatch 'doesn''t pass -WorkspaceRoot') $d.Out
+    Check 'doctor: a synced home has its status line and cache TTL, with nothing to WARN' ($d.Out -match 'ok\s+\[firm\] status line in place' -and $d.Out -match 'ok\s+\[firm\] subagent prompt cache TTL is 1h' -and $d.Out -notmatch 'WARN\s+\[firm\] (statusLine|no statusLine|subagentPromptCacheTtl)') $d.Out
+    $slFile = "$tmp\.claude\settings.json"; $slMan = "$tmp\.claude\dossier.managed.json"
+    $slOrig = [IO.File]::ReadAllText($slFile); $slManOrig = [IO.File]::ReadAllText($slMan)
+    foreach ($case in @(
+        @{ n = 'a missing status line WARNs'; edit = { $_.Remove('statusLine') }; want = 'WARN\s+\[firm\] no statusLine' },
+        @{ n = 'a dossier status line in an old form WARNs'; edit = { $_.statusLine.refreshInterval = 5 }; want = 'WARN\s+\[firm\] statusLine .* isn''t dossier''s current form' },
+        @{ n = 'a status line of the user''s own is ok, not a WARN'; edit = { $_.statusLine = [ordered]@{ type = 'command'; command = 'mine.sh' } }; want = 'ok\s+\[firm\] statusLine is your own'; not = 'WARN\s+\[firm\] (no )?statusLine' },
+        @{ n = 'a missing cache TTL WARNs'; edit = { $_.Remove('subagentPromptCacheTtl') }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl isn''t set' },
+        @{ n = 'a cache TTL the user set is ok, not a WARN'; edit = { $_.subagentPromptCacheTtl = '5m' }; want = 'ok\s+\[firm\] subagentPromptCacheTtl is your own value \(''5m''\)'; not = 'WARN\s+\[firm\] subagentPromptCacheTtl' },
+        @{ n = 'a cache TTL Sync tracked but that changed WARNs'; edit = { $_.subagentPromptCacheTtl = '5m' }; man = { $_.subagentPromptCacheTtl = '5m' }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl is ''5m'', not ''1h''' })) {
+        $s = Read-Json $slFile; $s | ForEach-Object $case.edit; [IO.File]::WriteAllText($slFile, ($s | ConvertTo-Json -Depth 32))
+        if ($case.man) { $mj = Read-Json $slMan; $mj | ForEach-Object $case.man; [IO.File]::WriteAllText($slMan, ($mj | ConvertTo-Json -Depth 32)) }
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor: $($case.n)" ($d.Code -eq 0 -and $d.Out -match $case.want -and (-not $case.not -or $d.Out -notmatch $case.not)) $d.Out
+        [IO.File]::WriteAllText($slFile, $slOrig); [IO.File]::WriteAllText($slMan, $slManOrig)
+    }
     }
 
     if (Section 'doctor: a guard hook counts only under a matcher that covers what it guards') {
@@ -1191,6 +1218,14 @@ try {
         $d = Run 'Test-Dossier.ps1'
         Check "doctor accepts a session guard hook under matcher '$m'" ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
     }
+    Set-GuardMatcher 'SessionStart' 'dossier-guard' 'startup'
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    $sg = @((Read-Json "$tmp\.claude\settings.json").hooks.SessionStart | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-guard' })
+    Check 'sync resets a wrong matcher on the session guard hook' ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips' -and $sg.Count -eq 1 -and -not $sg[0].Contains('matcher')) $d.Out
+    Set-GuardMatcher 'SessionStart' 'dossier-guard' 'startup|resume|fork|clear'
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync leaves a session guard matcher that covers every session' ($r.Out -match 'In sync\.' -and @((Read-Json "$tmp\.claude\settings.json").hooks.SessionStart | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-guard' })[0].matcher -eq 'startup|resume|fork|clear') $r.Out
     [IO.File]::WriteAllText("$tmp\.claude\settings.json", $orig)
 
     Write-Registry @($acmeOut, $widget) -Permissions $shared
@@ -1576,6 +1611,11 @@ try {
     $r = Run 'Sync-Dossier.ps1'
     Check 'sync -Json lists an agents link left alone as skipped, as the text says' ($r.Out -match 'warn\s+.*gamma\\agents links to .*, not' -and @(SyncSkipped | Where-Object { $_.entry -ceq 'gamma' -and $_.action -ceq 'link' -and $_.path -ceq "$gHome\agents" -and $_.reason -match '^links to ' }).Count -eq 1) $r.Out
     [IO.Directory]::Delete("$gHome\agents")
+    New-Item -ItemType Directory -Path "$gHome\agents" | Out-Null
+    Copy-Item "$fHome\agents\bob.md" "$gHome\agents\bob-custom.md"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'a marked agent copy under another file name stops the swap to the link and survives' (-not (Get-Item -LiteralPath "$gHome\agents" -Force).LinkType -and (Test-Path "$gHome\agents\bob-custom.md") -and $r.Out -match 'warn\s+.*gamma\\agents has agents of its own \(bob-custom\.md\)') $r.Out
+    Remove-Item -Recurse "$gHome\agents"
 
     # editing the roster: linked homes see it at once, enterprise copies wait for Sync
     Agent 'rae' 'Voice: very dry.'
@@ -2893,7 +2933,7 @@ try {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
     Get-ChildItem -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { $_.LinkType -and $_.PSIsContainer } | ForEach-Object { [IO.Directory]::Delete($_.FullName) }
-    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmp, "$tmp-out" -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Sections run ($($script:ran.Count) of $($sectionNames.Count)): $($script:ran -join '; ')"

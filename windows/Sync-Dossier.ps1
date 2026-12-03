@@ -195,7 +195,11 @@ function Sync-AgentsLink($Entry) {
     if ($item -and $item.LinkType) { Skip 'link' $dir "links to $(@($item.Target)[0]), not $target"; Write-Host "  warn  $dir links to $(@($item.Target)[0]), not $target; left alone"; return }
     if ($item) {
         $files = @(Get-DsrScopedChildren $dir)
-        $own = @($files | Where-Object { $_.PSIsContainer -or -not (Read-DsrScoped $_.FullName).Contains($script:DsrAgentMarker) })
+        $own = @($files | Where-Object {
+            if ($_.PSIsContainer) { return $true }
+            $text = Read-DsrScoped $_.FullName
+            -not ($text.Contains($script:DsrAgentMarker) -and (Get-DsrAgentFrontmatter $text)['name'] -ceq $_.BaseName)
+        })
         if ($own.Count) { Skip 'link' $dir 'has agents of its own'; Write-Host "  warn  $dir has agents of its own ($(($own | ForEach-Object Name) -join ', ')); move them to your roster, then rerun Sync to link it"; return }
         Step "replace $dir with a link to $target" {
             foreach ($f in $files) { Remove-DsrScoped $f.FullName }
@@ -272,7 +276,14 @@ function Sync-Settings($Entry) {
     if (-not $s.Contains('hooks') -or $null -eq $s.hooks) { $s.hooks = [ordered]@{} }
     $groups = @(); if ($s.hooks.Contains('SessionStart')) { $groups = @($s.hooks.SessionStart | Where-Object { $null -ne $_ }) }
     $has = $false
-    foreach ($g in $groups) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-guard.ps1*') { $has = $true; $h.command = $cmd } } }
+    foreach ($g in $groups) {
+        foreach ($h in @($g.hooks)) {
+            if ([string]$h.command -like '*dossier-guard.ps1*') {
+                $has = $true; $h.command = $cmd
+                if ($g.Contains('matcher') -and -not (Test-DsrHooked @{ hooks = @{ SessionStart = @($g) } } 'SessionStart' 'dossier-guard.ps1' @('startup', 'resume', 'fork'))) { $g.Remove('matcher') }
+            }
+        }
+    }
     if (-not $has) { $groups += [ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }) } }
     $s.hooks.SessionStart = $groups
 

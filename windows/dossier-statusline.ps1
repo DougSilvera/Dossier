@@ -43,7 +43,7 @@ try {
     $dir = Join-Path $homeDir 'dossier-gui'
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $file = Join-Path $dir 'limits.json'
-    $tmpFile = Join-Path $dir ("limits.{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+    $tmpFile = Join-Path $dir 'limits.tmp'
     [IO.File]::WriteAllText($tmpFile, ($limits | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     try { [IO.File]::Move($tmpFile, $file, $true) } catch { Remove-Item -LiteralPath $tmpFile -ErrorAction SilentlyContinue }
 } catch { }
