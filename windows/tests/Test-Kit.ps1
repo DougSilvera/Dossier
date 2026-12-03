@@ -1176,13 +1176,56 @@ try {
         @{ n = 'a status line of the user''s own is ok, not a WARN'; edit = { $_.statusLine = [ordered]@{ type = 'command'; command = 'mine.sh' } }; want = 'ok\s+\[firm\] statusLine is your own'; not = 'WARN\s+\[firm\] (no )?statusLine' },
         @{ n = 'a missing cache TTL WARNs'; edit = { $_.Remove('subagentPromptCacheTtl') }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl isn''t set' },
         @{ n = 'a cache TTL the user set is ok, not a WARN'; edit = { $_.subagentPromptCacheTtl = '5m' }; want = 'ok\s+\[firm\] subagentPromptCacheTtl is your own value \(''5m''\)'; not = 'WARN\s+\[firm\] subagentPromptCacheTtl' },
-        @{ n = 'a cache TTL Sync tracked but that changed WARNs'; edit = { $_.subagentPromptCacheTtl = '5m' }; man = { $_.subagentPromptCacheTtl = '5m' }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl is ''5m'', not ''1h''' })) {
+        @{ n = 'a cache TTL Sync tracked but that changed WARNs'; edit = { $_.subagentPromptCacheTtl = '5m' }; man = { $_.subagentPromptCacheTtl = '5m' }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl is ''5m'', not ''1h''' },
+        @{ n = 'a tracked 1h written as 1H WARNs, as Sync counts it as its own and rewrites it'; edit = { $_.subagentPromptCacheTtl = '1H' }; want = 'WARN\s+\[firm\] subagentPromptCacheTtl is ''1H'', not ''1h''' },
+        @{ n = 'a cache TTL of 1H that Sync never tracked is the user''s own'; edit = { $_.subagentPromptCacheTtl = '1H' }; man = { $_.Remove('subagentPromptCacheTtl') }; want = 'ok\s+\[firm\] subagentPromptCacheTtl is your own value \(''1H''\)'; not = 'WARN\s+\[firm\] subagentPromptCacheTtl' })) {
         $s = Read-Json $slFile; $s | ForEach-Object $case.edit; [IO.File]::WriteAllText($slFile, ($s | ConvertTo-Json -Depth 32))
         if ($case.man) { $mj = Read-Json $slMan; $mj | ForEach-Object $case.man; [IO.File]::WriteAllText($slMan, ($mj | ConvertTo-Json -Depth 32)) }
         $d = Run 'Test-Dossier.ps1'
         Check "doctor: $($case.n)" ($d.Code -eq 0 -and $d.Out -match $case.want -and (-not $case.not -or $d.Out -notmatch $case.not)) $d.Out
         [IO.File]::WriteAllText($slFile, $slOrig); [IO.File]::WriteAllText($slMan, $slManOrig)
     }
+
+    # a client-roots folder outside workspaceRoot gets the same scan
+    $regText2 = [IO.File]::ReadAllText($env:DOSSIER_CONFIG)
+    $out = "$tmp-out"
+    New-Item -ItemType Directory -Path "$out\clients\oc", "$out\clients\stray" -Force | Out-Null
+    Write-Registry @($acme, $widget, (Client @{ key = 'oc'; root = "$out\clients\oc" }))
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: an item beside a client root outside workspaceRoot is a FAIL' ($d.Code -eq 1 -and $d.Out -match 'FAIL\s+1 item\(s\) beside the client roots.*: .*clients\\stray' -and $d.Out -notmatch 'WARN\s+client roots sit in') $d.Out
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'doctor firm: the outside client-roots folder is scanned too' ($d.Out -match 'FAIL\s+1 item\(s\) beside the client roots.*clients\\stray') $d.Out
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'oc')
+    Check 'doctor: a key scope does not scan the outside client-roots folder' ($d.Out -notmatch 'beside the client roots') $d.Out
+    Remove-Item -Recurse -Force "$out\clients\stray"
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a clean outside client-roots folder has no stray FAIL' ($d.Out -notmatch 'beside the client roots') $d.Out
+    Write-Registry @($acme, $widget, (Client @{ key = 'op'; root = "$tmp\op" }))
+    New-Item -ItemType Directory -Path "$tmp\op", "$tmp\junk-in-profile" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a client root directly in the profile gets a WARN and the profile is not scanned' ($d.Out -match 'WARN\s+client roots sit in .*which is or holds' -and $d.Out -notmatch 'FAIL\s+\d+ item\(s\) beside the client roots|junk-in-profile|Documents') $d.Out
+    Remove-Item -Recurse -Force "$tmp\op", "$tmp\junk-in-profile"
+    Write-Registry @($acme, $widget, (Client @{ key = 'oh'; root = "$out\oh" })) -Top @{ workspaceRoot = "$out\workspace\w"; firm = [ordered]@{ hubRoot = "$out\workspace\w\hub"; sandboxRoot = "$out\workspace\w\sandbox"; expectEmail = 'me@firm.test' } }
+    New-Item -ItemType Directory -Path "$out\oh", "$out\junk", "$out\workspace\w" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a client-roots folder that holds workspaceRoot gets a WARN and is not scanned' ($d.Out -match 'WARN\s+client roots sit in .*which is or holds' -and $d.Out -notmatch 'FAIL\s+\d+ item\(s\) beside the client roots|junk') $d.Out
+    Write-Registry @($acme, $widget, (Client @{ key = 'od'; root = "$env:SystemDrive\dossier-kit-od" }))
+    $d = Run 'Test-Dossier.ps1'
+    Check 'doctor: a client root directly under a drive root gets a WARN and the drive is not scanned' ($d.Out -match 'WARN\s+client roots sit in .*a drive root' -and $d.Out -notmatch 'FAIL\s+\d+ item\(s\) beside the client roots|RECYCLE') $d.Out
+    Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+    [IO.File]::WriteAllText($env:DOSSIER_CONFIG, $regText2)
+
+    # a junctioned homes folder is one folder in firm scope
+    Move-Item -LiteralPath "$tmp\.claude-homes" -Destination "$tmp\realhomes"
+    New-Item -ItemType Junction -Path "$tmp\.claude-homes" -Target "$tmp\realhomes" | Out-Null
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'doctor firm: a junctioned homes folder gives no false unregistered-home FAIL' ($d.Out -notmatch 'no entry registers') $d.Out
+    New-Item -ItemType Directory -Path "$tmp\realhomes\gone" -Force | Out-Null
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'firm')
+    Check 'doctor firm: through a junctioned homes folder, an unregistered folder is still the one FAIL' ($d.Out -match 'FAIL\s+1 folder\(s\) in .*that no entry registers as its home.*: gone\b' -and ([regex]::Matches($d.Out, 'no entry registers')).Count -eq 1) $d.Out
+    Remove-Item -LiteralPath "$tmp\realhomes\gone"
+    [IO.Directory]::Delete("$tmp\.claude-homes")
+    Move-Item -LiteralPath "$tmp\realhomes" -Destination "$tmp\.claude-homes"
     }
 
     if (Section 'doctor: a guard hook counts only under a matcher that covers what it guards') {
@@ -2106,6 +2149,45 @@ try {
     [IO.Directory]::Delete($wLink)
 
     Drop-Leftovers coreprod
+    }
+    if (Section 'paths: a scoped run checks each hop of a link before following it') {
+    Write-Registry @($acme, $widget)
+    $aHome = "$tmp\.claude-homes\acme"; $hx = "$tmp\hopx"
+    New-Item -ItemType Directory -Path $aHome, $hx, "$hx\fa", "$hx\fb" -Force | Out-Null
+    New-Item -ItemType Junction -Path "$hx\hop" -Target $aHome | Out-Null
+    New-Item -ItemType Junction -Path "$hx\hop2" -Target "$hx\hop" | Out-Null
+    New-Item -ItemType Junction -Path "$hx\other" -Target $aHome | Out-Null
+    New-Item -ItemType Junction -Path "$hx\viaA" -Target $aHome | Out-Null
+    New-Item -ItemType Junction -Path "$hx\toW" -Target "$tmp\.claude-homes\widgetco" | Out-Null
+    New-Item -ItemType Junction -Path "$hx\ok1" -Target "$hx\fa" | Out-Null
+    New-Item -ItemType Junction -Path "$hx\ok2" -Target "$hx\ok1" | Out-Null
+    New-Item -ItemType Junction -Path "$hx\okb" -Target "$hx\fa" | Out-Null
+    New-Item -ItemType Junction -Path "$hx\cb" -Target "$hx\fb" | Out-Null
+    Remove-Item -LiteralPath "$hx\fb"
+    New-Item -ItemType Junction -Path "$hx\fb" -Target "$hx\cb" | Out-Null
+    $x = Read-DsrRegistry -Scope firm; Set-DsrScope $x 'firm'
+    Check 'hops firm: a link whose target is a link into an enterprise home is refused' (-not (Test-DsrLinkHopsInScope "$hx\hop2"))
+    Check 'hops firm: so is a single link into an enterprise home' (-not (Test-DsrLinkHopsInScope "$hx\hop"))
+    Check 'hops firm: two in-scope links to the same enterprise home do not compare equal' (-not (Test-DsrScopedSamePath "$hx\hop2" "$hx\other"))
+    Check 'hops firm: a link above the path is a hop too' (-not (Test-DsrScopedSamePath "$hx\viaA\agents" "$hx\viaA\agents"))
+    Check 'hops firm: a chain of in-scope links is followed and compares equal' ((Test-DsrLinkHopsInScope "$hx\ok2") -and (Test-DsrScopedSamePath "$hx\ok2" "$hx\okb"))
+    $threw = { param($sb) try { & $sb | Out-Null; $false } catch { $true } }
+    Check 'hops firm: every scoped helper refuses a path through a link into an enterprise home' ((& $threw { Get-DsrScopedChildren "$hx\hop2" }) -and (& $threw { Test-DsrScoped "$hx\hop2\x" }) -and (& $threw { Read-DsrScoped "$hx\hop2\x" }) -and (& $threw { Get-DsrScopedItem "$hx\hop2\x" }))
+    Check 'hops firm: a path through in-scope links is still listed' ((Test-DsrScoped "$hx\ok2") -and -not (& $threw { Get-DsrScopedChildren "$hx\ok2" }))
+    Check 'hops firm: a link cycle is refused, not followed forever' (-not (Test-DsrLinkHopsInScope "$hx\fb"))
+    Check 'hops firm: a path with no links is in scope' (Test-DsrLinkHopsInScope "$tmp\.claude")
+    Check 'hops firm: a path that does not exist is in scope' (Test-DsrLinkHopsInScope "$tmp\.claude\no\such\thing")
+    [IO.File]::WriteAllText("$hx\plain.txt", 'x'); New-Item -ItemType HardLink -Path "$hx\plain2.txt" -Target "$hx\plain.txt" | Out-Null
+    Check 'hops firm: a hard-linked file is not a hop, and the scoped helpers still read it' ((Test-DsrLinkHopsInScope "$hx\plain.txt") -and (Test-DsrScoped "$hx\plain2.txt") -and ((Read-DsrScoped "$hx\plain.txt") -ceq 'x'))
+    Remove-Item -LiteralPath "$hx\plain.txt", "$hx\plain2.txt"
+    $script:DsrScope = $null
+    Check 'hops: with no scope set, nothing is refused' (Test-DsrLinkHopsInScope "$hx\hop2")
+    $x = Read-DsrRegistry -Scope acme; Set-DsrScope $x 'acme'
+    Check 'hops acme: a link into the enterprise entry''s own home is in scope' (Test-DsrLinkHopsInScope "$hx\hop2")
+    Check 'hops acme: a link into another entry''s home is refused' (-not (Test-DsrLinkHopsInScope "$hx\toW"))
+    $script:DsrScope = $null
+    foreach ($n in 'hop2', 'hop', 'other', 'viaA', 'toW', 'ok2', 'ok1', 'okb', 'cb', 'fb') { [IO.Directory]::Delete("$hx\$n") }
+    Remove-Item -LiteralPath "$hx\fa"; Remove-Item -LiteralPath $hx
     }
     if (Section 'a pinned enterprise home: skipped from anywhere but its pinned copy, Edit-only denies on its own pin files') {
     Write-Registry @($acme, $widget)

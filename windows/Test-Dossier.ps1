@@ -15,19 +15,21 @@
 # FAIL  a home logged in to the wrong account; a home that links into another home; a CLAUDE.md
 #       above a client or product root (it would load into every session there); missing deny
 #       rules (including product folders added since the last Sync, the registry and the roster,
-#       and the entry's own permissions.deny) or guard hooks, or a guard
-#       hook whose matcher doesn't cover what it guards; an enterprise root readable from the
-#       firm home; one entry's memory or transcripts stored in another entry's home; a client
-#       repo forked from a product repo clients can't read in full; an item beside the client roots,
-#       or a folder in a homes folder (the parent of a non-firm home), that no entry registers (firm
-#       scope and all; names only, nothing inside a home is read; the firm home, profile, workspace
-#       and roots are never scanned as homes folders, and a home sitting in one gets a WARN).
-# WARN  a home not logged in yet; missing shared allow rules; a missing or out-of-date status line or
-#       subagent cache TTL; other folders under the workspace in no
-#       registered root; a former root (formerRoots) still on disk; a shared skill that is still a link in an enterprise home; a marked skill copy in
-#       a non-enterprise home with no trusted.json; an enterprise client based on a product that doesn't allow enterprise
-#       reads; registered repos not cloned yet; a based-on client with no product status; a fork
-#       that shares no commit with its product repo; leftover claude-multi-account-kit wiring.
+#       and the entry's own permissions.deny) or guard hooks, or a guard hook whose matcher
+#       doesn't cover what it guards; an enterprise root readable from the firm home; one entry's
+#       memory or transcripts stored in another entry's home; a client repo forked from a product
+#       repo clients can't read in full; an item beside the client roots (also in a client-roots
+#       folder outside the workspace), or a folder in a homes folder (the parent of a non-firm
+#       home), that no entry registers (firm scope and all; names only, nothing inside a home is
+#       read; the firm home, profile, workspace, roots and drive roots are never scanned as such
+#       folders, and a home or client root sitting in one gets a WARN).
+# WARN  a home not logged in yet; missing shared allow rules; a missing or out-of-date status line
+#       or subagent cache TTL; other folders under the workspace in no registered root; a former
+#       root (formerRoots) still on disk; a shared skill that is still a link in an enterprise
+#       home; a marked skill copy in a non-enterprise home with no trusted.json; an enterprise
+#       client based on a product that doesn't allow enterprise reads; registered repos not
+#       cloned yet; a based-on client with no product status; a fork that shares no commit with
+#       its product repo; leftover claude-multi-account-kit wiring.
 
 param([string] $Scope = 'all', [switch] $Json)
 $ErrorActionPreference = 'Stop'
@@ -105,7 +107,7 @@ foreach ($e in $scopeEntries) {
     }
     $sessionSources = @('startup', 'resume', 'fork'); $shellTools = @('Bash', 'PowerShell')
     if (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1')) { Report 'FAIL' "$tag guard hook not wired in $settingsFile" }
-    elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1' $sessionSources)) { Report 'FAIL' "$tag guard hook in $settingsFile has a matcher that skips startup, resume or fork, so it doesn't check every session (remove the matcher)" }
+    elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-guard.ps1' $sessionSources)) { Report 'FAIL' "$tag guard hook in $settingsFile has a matcher that skips startup, resume or fork, so it doesn't check every session (Sync-Dossier -Apply)" }
     if (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1')) { Report 'FAIL' "$tag shell guard hook not wired in $settingsFile" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' 'dossier-shellguard.ps1' $shellTools)) { Report 'FAIL' "$tag shell guard hook in $settingsFile has a matcher that skips Bash or PowerShell, so those commands go unchecked (Sync-Dossier -Apply)" }
     elseif (-not (Test-DsrHooked $s 'PreToolUse' "dossier-shellguard.ps1`" -WorkspaceRoot `"$($reg.WorkspaceRoot.Replace('\', '/'))`"" $shellTools)) { Report 'WARN' "$tag shell guard hook doesn't pass -WorkspaceRoot $($reg.WorkspaceRoot), so every delete asks (Sync-Dossier -Apply)" }
@@ -122,7 +124,7 @@ foreach ($e in $scopeEntries) {
     if (Test-DsrScoped $managedFile) { try { $tracked = [string]((Read-DsrScoped $managedFile) | ConvertFrom-Json -AsHashtable).subagentPromptCacheTtl } catch { } }
     if ($ttl -ceq '1h') { Report 'ok' "$tag subagent prompt cache TTL is 1h" }
     elseif ($null -eq $ttl) { Report 'WARN' "$tag subagentPromptCacheTtl isn't set in $settingsFile (Sync-Dossier -Apply)" }
-    elseif ($tracked -and "$ttl" -ceq $tracked) { Report 'WARN' "$tag subagentPromptCacheTtl is '$ttl', not '1h' (Sync-Dossier -Apply)" }
+    elseif ($tracked -and "$ttl" -eq $tracked) { Report 'WARN' "$tag subagentPromptCacheTtl is '$ttl', not '1h' (Sync-Dossier -Apply)" }
     else { Report 'ok' "$tag subagentPromptCacheTtl is your own value ('$ttl'); Sync leaves it" }
 
     $agents = @(Get-DsrEntryAgents $reg $e)
@@ -219,19 +221,29 @@ if ($wide -and (Test-DsrScoped $reg.WorkspaceRoot)) {
     $homes = @($reg.Entries | ForEach-Object { $_.Home })
     $former = @($reg.Entries | ForEach-Object { $_.FormerRoots })
     $clientParents = @($reg.Entries | Where-Object Kind -eq 'client' | ForEach-Object { $_.Roots } | ForEach-Object { Split-Path $_ -Parent } | Where-Object { -not [string]::Equals($_, $reg.WorkspaceRoot, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -Unique)
-    $loose = @(); $strays = @(); $stale = @()
-    $scan = [Collections.Generic.Queue[string]]::new(); $scan.Enqueue($reg.WorkspaceRoot)
+    $loose = @(); $strays = @(); $stale = @(); $closedParents = @()
+    $scan = [Collections.Generic.Queue[object]]::new(); $scan.Enqueue(@($reg.WorkspaceRoot, $false))
+    $firmHome = ($reg.Entries | Where-Object Kind -eq 'firm' | Select-Object -First 1).Home
+    $otherRoots = @($reg.Entries | Where-Object Kind -ne 'client' | ForEach-Object { $_.Roots })
+    foreach ($cp in @($clientParents | Where-Object { -not (Test-DsrUnder $_ $reg.WorkspaceRoot) })) {
+        $closed = @($firmHome, (Get-DsrUserHome)) | Where-Object { [string]::Equals((Resolve-DsrPath $cp), (Resolve-DsrPath $_), [StringComparison]::OrdinalIgnoreCase) }
+        if (-not $closed) { $closed = [string]::Equals([IO.Path]::GetPathRoot($cp), $cp, [StringComparison]::OrdinalIgnoreCase) }
+        if (-not $closed) { $closed = (Test-DsrUnder $reg.WorkspaceRoot $cp) -or @($otherRoots | Where-Object { (Test-DsrUnder $_ $cp) -or (Test-DsrUnder $cp $_) }).Count }
+        if ($closed) { $closedParents += $cp } else { $scan.Enqueue(@($cp, $true)) }
+    }
     while ($scan.Count) {
-        foreach ($i in @(Get-DsrScopedChildren $scan.Dequeue() -Quiet)) {
+        $at = $scan.Dequeue(); $outside = $at[1]
+        foreach ($i in @(Get-DsrScopedChildren $at[0] -Quiet)) {
             $x = $i.FullName
             if (@($roots | Where-Object { Test-DsrUnder $x $_ }).Count) { continue }
             if (@($homes | Where-Object { [string]::Equals($x, $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { continue }
-            if ($i.PSIsContainer -and -not $i.LinkType -and @($roots | Where-Object { Test-DsrUnder $_ $x }).Count) { $scan.Enqueue($x); continue }
-            if (@($former | Where-Object { [string]::Equals($x, $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $stale += [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x); continue }
-            $rel = [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x)
-            if (@($clientParents | Where-Object { [string]::Equals((Split-Path $x -Parent), $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $strays += $rel } else { $loose += $rel }
+            if ($i.PSIsContainer -and -not $i.LinkType -and @($roots | Where-Object { Test-DsrUnder $_ $x }).Count) { $scan.Enqueue(@($x, $outside)); continue }
+            $rel = if ($outside) { $x } else { [IO.Path]::GetRelativePath($reg.WorkspaceRoot, $x) }
+            if (@($former | Where-Object { [string]::Equals($x, $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $stale += $rel; continue }
+            if ($outside -or @($clientParents | Where-Object { [string]::Equals((Split-Path $x -Parent), $_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $strays += $rel } else { $loose += $rel }
         }
     }
+    if ($closedParents.Count) { Report 'WARN' "client roots sit in $(($closedParents | Select-Object -First 12) -join ', '), which is or holds the firm home, the profile, a drive root, the workspace or a root of another kind; that folder is not scanned for items beside the client roots" }
     if ($strays.Count) { Report 'FAIL' "$($strays.Count) item(s) beside the client roots in no registered root (a removed entry's leftover root?): $(($strays | Select-Object -First 12) -join ', ')$(if ($strays.Count -gt 12) { ', ...' })" }
     if ($stale.Count) { Report 'WARN' "$($stale.Count) former root(s) still exist: $(($stale | Select-Object -First 12) -join ', ')$(if ($stale.Count -gt 12) { ', ...' })" }
     if ($loose.Count) { Report 'WARN' "$($loose.Count) item(s) under $($reg.WorkspaceRoot) in no registered root (run in the firm home): $(($loose | Select-Object -First 12) -join ', ')$(if ($loose.Count -gt 12) { ', ...' })" }
@@ -240,19 +252,34 @@ if ($wide -and (Test-DsrScoped $reg.WorkspaceRoot)) {
 if ($wide) {
     $firmHome = ($reg.Entries | Where-Object Kind -eq 'firm' | Select-Object -First 1).Home
     $roots = @($reg.Entries | ForEach-Object { $_.Roots })
+    # A homes folder in one form, so a junction and its target are one folder: its real path, unless a hop on the way
+    # leaves the scope (then the text). Only the folder itself is resolved, never anything inside a home.
+    $formOf = @{}
+    function Get-HomesFolderForm([string] $Dir) {
+        if (-not $formOf.ContainsKey($Dir)) {
+            $real = if (Test-DsrLinkHopsInScope $Dir) { Resolve-DsrRealPath $Dir } else { $null }
+            $formOf[$Dir] = if ($real -and (Test-DsrInScope $real)) { $real } else { Resolve-DsrPath $Dir }
+        }
+        return $formOf[$Dir]
+    }
     $homeParents = [ordered]@{}
     foreach ($e in @($reg.Entries | Where-Object Kind -ne 'firm')) {
         $pp = Split-Path $e.Home -Parent
-        if (-not $homeParents.Contains($pp)) { $homeParents[$pp] = @() }
-        $homeParents[$pp] += $e.Key
+        $form = Get-HomesFolderForm $pp
+        if (-not $homeParents.Contains($form)) { $homeParents[$form] = [pscustomobject]@{ Dir = $pp; Keys = @() } }
+        $homeParents[$form].Keys += $e.Key
     }
-    foreach ($pp in $homeParents.Keys) {
-        $closed = @($firmHome, (Get-DsrUserHome)) | Where-Object { [string]::Equals((Resolve-DsrPath $pp), (Resolve-DsrPath $_), [StringComparison]::OrdinalIgnoreCase) }
-        if (-not $closed) { $closed = (Test-DsrUnder $reg.WorkspaceRoot $pp) -or @($roots | Where-Object { (Test-DsrUnder $_ $pp) -or (Test-DsrUnder $pp $_) }).Count }
-        if ($closed) { Report 'WARN' "home of $(($homeParents[$pp] | ForEach-Object { "'$_'" }) -join ', ') is in $pp, which is or holds the firm home, the profile, the workspace or a root; that folder is not scanned for unregistered homes"; continue }
+    foreach ($form in $homeParents.Keys) {
+        $g = $homeParents[$form]; $pp = $g.Dir
+        $closed = $false
+        foreach ($q in @($pp, $form | Select-Object -Unique)) {
+            if (@($firmHome, (Get-DsrUserHome)) | Where-Object { [string]::Equals((Resolve-DsrPath $q), (Resolve-DsrPath $_), [StringComparison]::OrdinalIgnoreCase) }) { $closed = $true }
+            elseif ((Test-DsrUnder $reg.WorkspaceRoot $q) -or @($roots | Where-Object { (Test-DsrUnder $_ $q) -or (Test-DsrUnder $q $_) }).Count) { $closed = $true }
+        }
+        if ($closed) { Report 'WARN' "home of $(($g.Keys | ForEach-Object { "'$_'" }) -join ', ') is in $pp, which is or holds the firm home, the profile, the workspace or a root; that folder is not scanned for unregistered homes"; continue }
         if (-not (Test-DsrScoped $pp Container)) { continue }
-        $registered = @($reg.Entries | ForEach-Object { Resolve-DsrPath $_.Home })
-        $stray = @(Get-DsrScopedChildren $pp -Directory -Quiet | Where-Object { $n = Resolve-DsrPath $_.FullName; -not @($registered | Where-Object { [string]::Equals($_, $n, [StringComparison]::OrdinalIgnoreCase) }).Count } | ForEach-Object Name)
+        $registered = @($reg.Entries | ForEach-Object { Join-Path (Get-HomesFolderForm (Split-Path $_.Home -Parent)) (Split-Path $_.Home -Leaf) })
+        $stray = @(Get-DsrScopedChildren $pp -Directory -Quiet | Where-Object { $n = Join-Path $form $_.Name; -not @($registered | Where-Object { [string]::Equals($_, $n, [StringComparison]::OrdinalIgnoreCase) }).Count } | ForEach-Object Name)
         if ($stray.Count) { Report 'FAIL' "$($stray.Count) folder(s) in $pp that no entry registers as its home (a removed entry's leftover home still holds credentials and transcripts): $(($stray | Select-Object -First 12) -join ', ')$(if ($stray.Count -gt 12) { ', ...' })" }
     }
 }

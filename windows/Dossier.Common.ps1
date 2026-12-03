@@ -735,7 +735,7 @@ function Set-DsrScope($Reg, [string] $Scope) {
     $script:DsrScope = [pscustomobject]@{ Name = $Scope; Forbidden = @($forbidden | Where-Object { $_ }); Allowed = @($allowed | Where-Object { $_ }) }
 }
 
-function Assert-DsrInScope([string] $Path) {
+function Assert-DsrTextInScope([string] $Path) {
     if (-not $script:DsrScope -or -not $script:DsrScope.Forbidden.Count) { return }
     $p = ConvertFrom-DsrDevicePath $Path
     foreach ($f in $script:DsrScope.Forbidden) {
@@ -745,7 +745,43 @@ function Assert-DsrInScope([string] $Path) {
     }
 }
 
+function Test-DsrTextInScope([string] $Path) { try { Assert-DsrTextInScope $Path; return $true } catch { return $false } }
+
+function Assert-DsrInScope([string] $Path, [switch] $NoFollow) {
+    Assert-DsrTextInScope $Path
+    # -NoFollow: the caller reads or removes the last component's link status without following it
+    $hops = if ($NoFollow) { Split-Path $Path -Parent } else { $Path }
+    if ($hops -and -not (Test-DsrLinkHopsInScope $hops)) { throw "scope '$($script:DsrScope.Name)' does not cover $Path (a link on the way leaves it)" }
+}
+
 function Test-DsrInScope([string] $Path) { try { Assert-DsrInScope $Path; return $true } catch { return $false } }
+
+function Test-DsrLinkHopsInScope([string] $Path) {
+    # Reads the link status of each component of the path, and of each link's target in turn,
+    # without following any link, and checks every one against the scope first. False when a
+    # hop leaves the scope, a target can't be read, or the chain is longer than 16 links.
+    if (-not $script:DsrScope -or -not $script:DsrScope.Forbidden.Count) { return $true }
+    $todo = [Collections.Generic.Stack[string]]::new(); $todo.Push($Path); $budget = 16
+    while ($todo.Count) {
+        $p = Resolve-DsrPath (ConvertFrom-DsrDevicePath $todo.Pop())
+        if (-not $p -or -not (Test-DsrTextInScope $p)) { return $false }
+        $cur = [IO.Path]::GetPathRoot($p)
+        $segs = @($p.Substring($cur.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries))
+        for ($i = 0; $i -lt $segs.Count; $i++) {
+            $cur = Join-Path $cur $segs[$i]
+            $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue -ErrorVariable gi
+            if (-not $item) { if ($gi.Count -and $gi[0].Exception -isnot [Management.Automation.ItemNotFoundException]) { return $false }; break }
+            if (-not $item.LinkType -or $item.LinkType -eq 'HardLink') { continue }
+            $target = [string]@($item.Target)[0]
+            if (-not $target -or --$budget -lt 0) { return $false }
+            if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path (Split-Path $cur -Parent) $target }
+            $rest = if ($i + 1 -lt $segs.Count) { @($segs[($i + 1)..($segs.Count - 1)]) } else { @() }
+            $todo.Push((@($target) + $rest) -join '\')
+            break
+        }
+    }
+    return $true
+}
 
 function Test-DsrScopedSamePath([string] $A, [string] $B) {
     if (-not (Test-DsrInScope $A) -or -not (Test-DsrInScope $B)) { return $false }
@@ -890,7 +926,7 @@ function Test-DsrSkillCopy([string] $Dir) {
 
 function Read-DsrScoped([string] $Path) { Assert-DsrInScope $Path; return [IO.File]::ReadAllText($Path) }
 
-function Get-DsrScopedItem([string] $Path) { Assert-DsrInScope $Path; return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) }
+function Get-DsrScopedItem([string] $Path) { Assert-DsrInScope $Path -NoFollow; return (Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue) }
 
 function Get-DsrScopedChildren([string] $Path, [string] $Filter = '', [switch] $File, [switch] $Directory, [switch] $Quiet) {
     Assert-DsrInScope $Path
@@ -907,7 +943,7 @@ function New-DsrScopedDir([string] $Path) { Assert-DsrInScope $Path; New-Item -I
 function New-DsrScopedJunction([string] $Path, [string] $Target) { Assert-DsrInScope $Path; New-Item -ItemType Junction -Path $Path -Target $Target | Out-Null }
 
 function Remove-DsrScoped([string] $Path, [switch] $Recurse, [switch] $Link) {
-    Assert-DsrInScope $Path
+    Assert-DsrInScope $Path -NoFollow:$Link
     if ($Link) { [IO.Directory]::Delete($Path) }
     elseif ($Recurse) { Remove-Item -LiteralPath $Path -Recurse -Force }
     else { Remove-Item -LiteralPath $Path }
