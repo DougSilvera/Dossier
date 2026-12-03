@@ -409,8 +409,11 @@ try {
         }
     }
 
-    foreach ($t in ($text -split '[\s"''`;|&()<>,=]+')) {
-        if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:') { continue }
+    # Quotes are dropped in a second pass, so "clients"/* is read as the one word the shell makes of it.
+    $joined = $text -replace '["'']', ''
+    foreach ($m in @([regex]::Matches($text, '[^\s"''`;|&()<>,=]+')) + $(if ($joined -cne $text) { [regex]::Matches($joined, '[^\s"''`;|&()<>,=]+') })) {
+        $t = $m.Value
+        if ($t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:') { continue }
         $wild = $t.IndexOfAny([char[]]'*?[')
         try {
             if ($wild -ge 0) {
@@ -438,7 +441,10 @@ try {
     # tool, gets the broad form.
     $ps = $in.tool_name -eq 'PowerShell'
     $tail = if ($ps) { '(?:`(?:\r\n|[\s\S])|"(?:[^"`]|`[\s\S])*"|''[^'']*''|"(?![^"]*")|''(?![^'']*'')|[^;|&\r\n"''`])*' } else { '(?:\\(?:\r\n|[\s\S])|"(?:[^"\\]|\\[\s\S])*"|\$''(?:[^''\\]|\\[\s\S])*''|''[^'']*''|"(?![^"]*")|''(?![^'']*'')|\$(?!''(?:[^''\\]|\\[\s\S])*'')|[^;|&\r\n"''\\$])*' }
-    $open = if ($ps) { '' } else { '(?:(?:\\|["''])-?)?' }
+    # A flag counts after whitespace, or when it is glued to a word that holds anything the shell
+    # or PowerShell expands or joins ($ { } ( ) , a quote beside the flag): that word may become -r.
+    $glue = '\S*[^\s\w.\-/\\:~="'']\S*'
+    $open = if ($ps) { "(?<=(?:[\s`"'\)\]\}]|$glue)-?)" } else { "(?:(?:\\|[`"'])-?|(?<=(?:\s|$glue)-?))" }
     if ($in.tool_name -notin 'Bash', 'PowerShell' -or ($runText -match '\n' -and $runText -match $(if ($ps) { '\(|@[''"]|\{|<#|,\s*(?:#|\r?\n)' } else { '[(`]|\$[{\[]' }))) { $tail = '[^;|&]*'; $open = '' }
     $dir = 'dir\b<tail>(<open>-r|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
     $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b<tail><open>-r|cp\s+-[a-zA-Z]*[rR]|grep\s<tail><open>-[a-zA-Z]*[rR]|ls\s<tail><open>-[a-zA-Z]*R|Get-ChildItem\b<tail><open>-r|gci\b<tail><open>-r|<dir>|Select-String\b<tail><open>-r)|["''](?<=[/-][ck]\s*.)<dir>'.Replace('<dir>', $dir).Replace('<tail>', $tail).Replace('<open>', $open)

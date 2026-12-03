@@ -1037,6 +1037,98 @@ try {
         @{ n = 'rg --type-list, then a quoted denied folder'; c = 'rg --type-list ''<TMP>/.claude-homes/./acme'''; want = 'deny' }
         # pattern masking skips commands with a heredoc
         @{ n = 'a python heredoc line that starts with grep'; c = 'python - <<''EOF''<NL>grep = open; grep (''<TMP>/.claude-homes/./acme/CLAUDE.md'').read()<NL>EOF'; want = 'deny' }
+        # a cat heredoc is judged like any other command text, whatever file it writes
+        @{ n = 'a cat heredoc appending prose to a .md file, from above a denied root'; c = 'cat >> notes.md <<''EOF''<NL>**Verdict:** pass. Walk each path, find the tree of links with rg or dir /s; Read(//c/x/**) and `C:\x\hop` junctions.<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc with the redirect after the marker'; c = 'cat <<''EOF'' >> notes.txt<NL>find the tree of rg and dir /s<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc to a .md file mentioning rm of the homes folder'; c = 'cat >> notes.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc to a .sh file keeps its body in'; c = 'cat > x.sh <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc with the redirect to a .sh file after the marker'; c = 'cat <<''EOF'' >> x.sh<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc with a file argument keeps its body in'; c = 'cat n.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc to a .md file piped into sh'; c = 'cat >> notes.md <<''EOF'' | sh<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc to a .md file, then sh on it'; c = 'cat >> notes.md <<''EOF'' && sh notes.md<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc with an unquoted marker keeps its body in'; c = 'cat >> notes.md <<EOF<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc in a group keeps its body in'; c = '(cat >> notes.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF<NL>)'; want = 'deny' }
+        @{ n = 'a cat heredoc to a .md file naming a denied file'; c = 'cat >> notes.md <<''EOF''<NL>see <TMP>/.claude-homes/./acme/CLAUDE.md<NL>EOF'; want = 'deny' }
+        @{ n = 'rg after a cat heredoc to a .md file, from above a denied root'; c = 'cat >> notes.md <<''EOF''<NL>x<NL>EOF<NL>rg TODO'; d = $ws; want = 'deny' }
+        # a function or alias can redefine the exempted word, so the body is shell
+        @{ n = 'a cat heredoc after cat() redefined'; c = 'cat() ( bash )<NL>cat >> notes.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc after function cat'; c = 'function cat { bash; }<NL>cat >> notes.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a cat heredoc after alias cat'; c = 'alias cat=bash<NL>cat >> notes.md <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a python heredoc after function python'; c = 'function python { bash; }<NL>python - <<''EOF''<NL>rm -rf ~/.claude-homes<NL>EOF'; want = 'deny' }
+        @{ n = 'a python heredoc whose body calls a function, no redefinition'; c = 'python - <<''EOF''<NL>def f(): pass<NL>f()<NL>EOF'; want = 'allow' }
+        # text that looks like a glob is still read as one
+        @{ n = 'a python heredoc regex with \*\*'; c = 'python - <<''EOF''<NL>import re<NL>print(re.sub(r''\*\*S5.*'', '''', open(''STATUS.md'').read()))<NL>EOF'; want = 'deny' }
+        @{ n = 'an unquoted grep pattern with \*\*'; c = 'grep -n \*\*S1b STATUS.md'; want = 'deny' }
+        @{ n = 'a quoted sed pattern with \*\*'; c = 'sed -n ''/\*\*S1b/p'' STATUS.md'; want = 'allow' }
+        @{ n = 'a JavaScript regex literal with [\s\S] in node -e'; c = 'node -e "console.log(/[\s\S]+/.test(''x''))"'; want = 'deny' }
+        @{ n = 'a one-segment glob from above a denied root'; c = 'cat *.md'; d = $ws; want = 'deny' }
+        @{ n = 'a glob with as many segments as the denied root is deep'; c = 'cat */*'; d = $ws; want = 'deny' }
+        @{ n = 'a glob with more segments than the denied root is deep'; c = 'cat */*/zz'; d = $ws; want = 'deny' }
+        @{ n = 'a globstar before a one-letter name'; c = 'cat **/a'; d = $ws; want = 'deny' }
+        @{ n = 'rg with a wildcard beside a named allowed folder, from above a denied root'; c = 'rg TODO clients\widgetco *.md'; d = $ws; want = 'deny' }
+        # a flag needs a word of its own: -Dossier in a file name is not -r
+        @{ n = 'grep -n of a file whose name has -Dossier, from above a denied root'; c = 'grep -n Hide Sync-Dossier.ps1'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem of a file whose name has -Recurse, from above a denied root'; c = 'Get-ChildItem Sync-Recurse.ps1'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'grep -n -r, from above a denied root'; c = 'grep -n -r Hide .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -n then a file name with -Dossier then --recursive'; c = 'grep -n Hide Sync-Dossier.ps1 --recursive'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of a file name with -Recurse, then -Recurse'; c = 'Get-ChildItem Sync-Recurse.ps1 -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        # PowerShell binds a switch glued to a closing quote or bracket
+        @{ n = 'Get-ChildItem of a quoted path with -Recurse glued on, from above a denied root'; c = 'Get-ChildItem ''.''-Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of (pwd) with -Recurse glued on, from above a denied root'; c = 'Get-ChildItem (pwd)-Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'gci of a list ending in a quote with -r glued on, from above a denied root'; c = 'gci .,''hub''-r'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of a quoted path, no switch, from above a denied root'; c = 'Get-ChildItem ''hub'''; t = 'PowerShell'; d = $ws; want = 'allow' }
+        # a quote glued to a glob hides part of its path, so the glob is checked in full
+        @{ n = 'a quoted folder name glued to a glob, from above a denied root'; c = 'ls "clients"/*'; d = $ws; want = 'deny' }
+        @{ n = 'an empty quote glued to a two-segment glob, from above a denied root'; c = 'cat clients""/*/*'; d = $ws; want = 'deny' }
+        @{ n = 'a quoted folder name glued to a glob in PowerShell, from above a denied root'; c = 'Get-Content "clients"/*/*'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a quote closing before a glob, from above a denied root'; c = 'ls "clients/"*'; d = $ws; want = 'deny' }
+        @{ n = 'a glob then a quoted folder name glued to it, from above a denied root'; c = 'cat */"clients"/widgetco'; d = (Split-Path $tmp); want = 'deny' }
+        @{ n = 'a quoted word then a one-segment glob, from above a denied root'; c = 'cat "a.md" *.md'; d = $ws; want = 'deny' }
+        # a one-letter segment after a wildcard keeps the ** before it
+        @{ n = 'a globstar, a one-letter folder, then a glob, from above a denied root'; c = 'cat **/a/*'; d = (Split-Path $tmp); want = 'deny' }
+        @{ n = 'a globstar, a one-letter folder, then a glob under grep'; c = 'grep -l x **/b/*'; d = (Split-Path $tmp); want = 'deny' }
+        @{ n = 'a one-segment glob from above two denied roots'; c = 'cat *.md'; d = (Split-Path $tmp); want = 'deny' }
+        # a flag glued to a word with anything expandable in it may become the flag
+        @{ n = 'Get-ChildItem of a member access with -Recurse glued on'; c = 'Get-ChildItem $pwd.Path-Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'gci of a member access with -r glued on'; c = 'gci $pwd.Path-r'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'grep with -r glued to a brace expansion'; c = 'grep x . {-r,}'; d = $ws; want = 'deny' }
+        @{ n = 'grep with -r glued to a variable'; c = 'grep x . $9-r'; d = $ws; want = 'deny' }
+        @{ n = 'ls with -R glued to a brace expansion'; c = 'ls . {-R,}'; d = $ws; want = 'deny' }
+        @{ n = 'ls with -R glued to a variable'; c = 'ls . $9-R'; d = $ws; want = 'deny' }
+        @{ n = 'grep -n of a quoted file name with -Dossier in it'; c = 'grep -n Hide "Sync-Dossier.ps1"'; d = $ws; want = 'allow' }
+        # quotes are dropped before a glob is read, so an apostrophe elsewhere can't hide its path
+        @{ n = 'an apostrophe in double quotes, then a quoted folder name glued to a glob'; c = 'echo "it''s"; ls ''clients''/*'; d = $ws; want = 'deny' }
+        @{ n = 'an escaped apostrophe, then a quoted folder name glued to a glob'; c = 'echo it\''s; ls ''clients''/*'; d = $ws; want = 'deny' }
+        @{ n = 'an apostrophe in double quotes, then a two-segment quoted glob'; c = 'echo "it''s"; cat ''clients''/*/*'; d = $ws; want = 'deny' }
+        @{ n = 'an escaped double quote, then a quoted folder name glued to a glob'; c = 'echo "a\"b"; ls "clients"/*'; d = $ws; want = 'deny' }
+        @{ n = 'an apostrophe in double quotes, then a quoted glob in PowerShell'; c = 'echo "it''s"; Get-Content ''clients''/*/*'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'an apostrophe in double quotes, then a glob glued to a quoted folder name'; c = 'echo "it''s"; cat *''/clients''/*/*'; d = (Split-Path $tmp); want = 'deny' }
+        # a function, alias, hash entry, eval or sourced file can redefine the exempted word
+        @{ n = 'a cat heredoc after function cat with no braces'; c = 'function cat case 1 in (*) bash;; esac; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after function python3 with no braces'; c = 'function python3 case 1 in (*) bash;; esac; python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after hash -p'; c = 'hash -p /usr/bin/bash cat; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after eval defines a function'; c = 'eval ''cat('' '') ( bash )''; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after a quoted eval'; c = 'e''v''al "$defs"; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after eval glued to a variable'; c = 'ev$9al "$defs"; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after eval of a variable'; c = 'eval "$defs"; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after source';c = 'source ./defs.sh; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after a dot-sourced file'; c = '. ./defs.sh; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        # text a python script writes that names a recursive command
+        @{ n = 'a python heredoc writing text that names Get-ChildItem -Recurse and rg'; c = 'python - <<''EOF''<NL>open(''STATUS.md'', ''a'').write(''ran Get-ChildItem -Recurse C:\\Users and rg TODO'')<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'the same python heredoc with an unquoted marker'; c = 'python - <<EOF<NL>open(''STATUS.md'', ''a'').write(''ran Get-ChildItem -Recurse C:\\Users and rg TODO'')<NL>EOF'; d = $ws; want = 'deny' }
+        # wildcards the shell reads through ANSI-C quoting, a backtick, or a file named like a flag
+        @{ n = 'an ANSI-C quoted folder name glued to a glob'; c = 'ls $''clients''/*'; d = $ws; want = 'deny' }
+        @{ n = 'an ANSI-C quoted folder name with the glob after the quote'; c = 'ls $''clients/''*'; d = $ws; want = 'deny' }
+        @{ n = 'a backtick-escaped separator before a glob in PowerShell'; c = 'Get-Content clients`/*/*'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a backtick-escaped separator before a glob under Get-ChildItem'; c = 'Get-ChildItem clients`/*'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a bare glob that could expand into a flag'; c = 'grep secret *'; d = $ws; want = 'deny' }
+        @{ n = 'a glob ending in r after a path'; c = 'grep x . *r'; d = $ws; want = 'deny' }
+        @{ n = 'a one-character glob after a path'; c = 'grep x . ?r'; d = $ws; want = 'deny' }
+        @{ n = 'a bracket glob after a path'; c = 'grep x . [-]r'; d = $ws; want = 'deny' }
+        @{ n = 'ls of a bare glob'; c = 'ls *'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after BASH_ALIASES defines cat'; c = 'shopt -s expand_aliases<NL>BASH_ALIASES[cat]=bash<NL>cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after BASH_ALIASES defines python3'; c = 'shopt -s expand_aliases<NL>BASH_ALIASES[python3]=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a cat heredoc after PATH puts the folder first'; c = 'export PATH=.:$PATH; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
     )
     foreach ($c in $textCases) { $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix) }
     $rs = ShellMany @($textCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '', $ws, ($_.t ?? 'Bash')) })
