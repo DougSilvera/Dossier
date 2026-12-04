@@ -22,14 +22,19 @@
 #       folder outside the workspace), or a folder in a homes folder (the parent of a non-firm
 #       home), that no entry registers (firm scope and all; names only, nothing inside a home is
 #       read; the firm home, profile, workspace, roots and drive roots are never scanned as such
-#       folders, and a home or client root sitting in one gets a WARN).
+#       folders, and a home or client root sitting in one gets a WARN); a home with the
+#       dossier-ops skill but no SessionEnd hook to stop its services; a services.json at an
+#       entry's root that doesn't parse, has no "services" list, or names a cwd or log outside
+#       that root.
 # WARN  Claude Code older than 2.1.314 (it does not run the shell guard on Monitor commands); a home not logged in yet; missing shared allow rules; a missing or out-of-date status line
 #       or subagent cache TTL; other folders under the workspace in no registered root; a former
 #       root (formerRoots) still on disk; a shared skill that is still a link in an enterprise
 #       home; a marked skill copy in a non-enterprise home with no trusted.json; an enterprise
 #       client based on a product that doesn't allow enterprise reads; registered repos not
 #       cloned yet; a based-on client with no product status; a fork that shares no commit with
-#       its product repo; leftover claude-multi-account-kit wiring.
+#       its product repo; leftover claude-multi-account-kit wiring; an ops agent with no dossier-ops
+#       skill; no SessionStart hook reporting services a crashed session left running; unknown keys
+#       in services.json, a service with no start command, or a dependsOn naming a missing service.
 
 param([string] $Scope = 'all', [switch] $Json)
 $ErrorActionPreference = 'Stop'
@@ -64,6 +69,39 @@ if ($Scope -ieq 'all') {
 }
 $wide = $Scope -ieq 'all' -or $Scope -ieq 'firm'
 $checked = @(@($scopeEntries) + @(if ($Scope -ieq 'firm') { $outside }))
+
+function Test-ServicesFile($Entry) {
+    $tag = "[$($Entry.Key)]"
+    $file = Join-Path $Entry.Roots[0] 'services.json'
+    foreach ($r in @($Entry.Repos)) {
+        $nested = Join-Path (Join-Path $Entry.Roots[0] $r.Dir) 'services.json'
+        if (Test-DsrScoped $nested Leaf) { Report 'WARN' "$tag $nested is ignored: the ops helper reads only $file" }
+    }
+    if (-not (Test-DsrScoped $file Leaf)) { return }
+    try { $doc = (Read-DsrScoped $file) | ConvertFrom-Json -AsHashtable } catch { Report 'FAIL' "$tag $file doesn't parse: $($_.Exception.Message)"; return }
+    if ($doc -isnot [System.Collections.IDictionary] -or $doc['services'] -isnot [System.Collections.IList]) { Report 'FAIL' "$tag $file needs a top-level `"services`" list"; return }
+    $before = $script:fails
+    foreach ($k in @($doc.Keys | Where-Object { $_ -cne 'services' })) { Report 'WARN' "$tag ${file}:unknown key '$k'" }
+    $names = @($doc['services'] | ForEach-Object { if ($_ -is [System.Collections.IDictionary]) { [string]$_['name'] } })
+    $n = 0
+    foreach ($s in @($doc['services'])) {
+        $n++
+        if ($s -isnot [System.Collections.IDictionary] -or -not [string]$s['name']) { Report 'FAIL' "$tag ${file}:service #$n has no name"; continue }
+        $what = "$tag ${file}:service '$($s['name'])'"
+        foreach ($k in @($s.Keys | Where-Object { $_ -cnotin 'name', 'start', 'cwd', 'port', 'health', 'log', 'dependsOn' })) { Report 'WARN' "$what has unknown key '$k'" }
+        if ($s['health'] -is [System.Collections.IDictionary]) {
+            foreach ($k in @($s['health'].Keys | Where-Object { $_ -cnotin 'url', 'status', 'port' })) { Report 'WARN' "$what has unknown health key '$k'" }
+        }
+        if (-not [string]$s['start']) { Report 'WARN' "$what has no start command" }
+        foreach ($p in 'cwd', 'log') {
+            if (-not $s.Contains($p)) { continue }
+            $full = if ([IO.Path]::IsPathRooted([string]$s[$p])) { $null } else { Join-Path $Entry.Roots[0] ([string]$s[$p]) }
+            if (-not $full -or -not (Test-DsrUnder $full $Entry.Roots[0])) { Report 'FAIL' "${what}: $p '$($s[$p])' is not inside $($Entry.Roots[0])" }
+        }
+        foreach ($d in @($s['dependsOn'] | Where-Object { $_ })) { if ([string]$d -cnotin $names) { Report 'WARN' "$what depends on '$d', which isn't in the list" } }
+    }
+    if ($script:fails -eq $before) { Report 'ok' "$tag services.json: $n service(s)" }
+}
 
 foreach ($e in $scopeEntries) {
     $tag = "[$($e.Key)]"
@@ -153,6 +191,14 @@ foreach ($e in $scopeEntries) {
             elseif (-not $k.LinkType -and (Test-DsrScoped (Join-Path $k.FullName $script:DsrSkillMarker) Leaf) -and -not (Test-DsrScoped (Join-Path (Get-DsrPinDir $e) 'trusted.json') Leaf)) { Report 'WARN' "$tag $($k.FullName) is a dossier copy, but this home has no trusted.json; Sync leaves it alone, so it won't follow its source" }
         }
     }
+    $opsSkill = Test-DsrScoped (Join-Path $e.Home 'skills\dossier-ops\SKILL.md') Leaf
+    if (@(Get-DsrEntryAgents $reg $e | Where-Object Role -eq 'ops').Count -and -not $opsSkill) { Report 'WARN' "$tag has an ops agent but no dossier-ops skill (Sync-Dossier -Apply)" }
+    if ($opsSkill) {
+        if (-not (Test-DsrHooked $s 'SessionEnd' 'dossier-opsend.ps1')) { Report 'FAIL' "$tag dossier-ops skill is installed but the SessionEnd hook that stops its services isn't wired in $settingsFile (Sync-Dossier -Apply)" }
+        elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-opsend.ps1')) { Report 'WARN' "$tag no SessionStart hook to report services a crashed session left running in $settingsFile (Sync-Dossier -Apply)" }
+        else { Report 'ok' "$tag ops hooks in place" }
+    }
+    Test-ServicesFile $e
     $lead = @($agents | Where-Object Role -eq 'lead' | ForEach-Object Name) | Select-Object -First 1
     if ($lead -and (-not $s -or $s.agent -ne $lead)) { Report 'WARN' "$tag main session should run as '$lead', but $settingsFile doesn't set it (Sync-Dossier -Apply)" }
     if ($e.Kind -eq 'firm' -and $s -and $s.permissions -and $s.permissions.additionalDirectories) {

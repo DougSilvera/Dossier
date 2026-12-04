@@ -21,6 +21,10 @@
 #     a statusLine of its own) and subagentPromptCacheTtl "1h" (unless the home set its own).
 #   - its home's CLAUDE.md is the personal rules file, if the registry names one. A CLAUDE.md
 #     this script didn't write is left alone and reported.
+#   - a home whose agents include the ops role gets the dossier-ops skill (skills\dossier-ops, written
+#     file by file, SKILL.md marked as dossier's) and two hooks running dossier-opsend.ps1: SessionEnd
+#     (stops the services the skill started) and SessionStart (reports ones a crashed session left).
+#     A home that loses the role loses the hooks and the skill.
 #   - every home has an agents folder, created first (empty when the registry has no agents).
 #   - client and product homes link the registry's sharedSkills from ~/.claude\skills, and
 #     nothing else. An enterprise home gets copies instead, from ~/.claude\skills (from accepted\ when
@@ -228,6 +232,50 @@ function Sync-ProductSkill($Entry) {
     }
 }
 
+$script:OpsSkillName = 'dossier-ops'
+function Test-EntryHasOps($Entry) { return [bool]@(Get-DsrEntryAgents $reg $Entry | Where-Object Role -eq 'ops').Count }
+
+function Sync-OpsSkill($Entry) {
+    $src = Join-Path (Split-Path $PSScriptRoot -Parent) "skills\$($script:OpsSkillName)"
+    $dir = Join-Path $Entry.Home "skills\$($script:OpsSkillName)"
+    if (Test-EntryHasOps $Entry) {
+        foreach ($f in @(Get-DsrScopedChildren $src -File)) {
+            $dst = Join-Path $dir $f.Name
+            $want = (Read-DsrScoped $f.FullName)
+            if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $want) { Step "write $dst" { Write-DsrScoped $dst $want -NoBackup } $dst -Content $want }
+        }
+    } elseif ((Test-DsrScoped (Join-Path $dir 'SKILL.md')) -and (Read-DsrScoped (Join-Path $dir 'SKILL.md')).Contains($script:DsrManagedMarker)) {
+        Step "remove $dir (no ops agent in this home)" { Remove-DsrScoped $dir -Recurse } $dir
+    }
+}
+
+function Set-OpsHook($Groups, [bool] $Want, [string] $Command, [string] $Matcher, [int] $Timeout = 0) {
+    $out = @(); $has = $false
+    foreach ($g in @($Groups)) {
+        $hooks = @($g.hooks | Where-Object { $null -ne $_ })
+        $ours = @($hooks | Where-Object { [string]$_.command -like '*dossier-opsend.ps1*' })
+        if (-not $ours.Count) { $out += $g; continue }
+        if (-not $Want) {
+            $rest = @($hooks | Where-Object { $_ -notin $ours })
+            if ($rest.Count) { $g.hooks = $rest; $out += $g }
+            continue
+        }
+        $has = $true
+        foreach ($h in $ours) { $h.command = $Command; if ($Timeout) { $h.timeout = $Timeout } }
+        if ($Matcher) { $g.matcher = $Matcher } elseif ($g.Contains('matcher')) { $g.Remove('matcher') }
+        $out += $g
+    }
+    if ($Want -and -not $has) {
+        $h = [ordered]@{ type = 'command'; command = $Command }
+        if ($Timeout) { $h.timeout = $Timeout }
+        $g = [ordered]@{}
+        if ($Matcher) { $g.matcher = $Matcher }
+        $g.hooks = @($h)
+        $out += $g
+    }
+    return , $out
+}
+
 function Ensure-Dir([string] $Path) {
     if (-not (Test-DsrScoped $Path)) { Step "create $Path" { New-DsrScopedDir $Path } $Path }
 }
@@ -285,7 +333,14 @@ function Sync-Settings($Entry) {
         }
     }
     if (-not $has) { $groups += [ordered]@{ hooks = @([ordered]@{ type = 'command'; command = $cmd }) } }
+    $ops = Test-EntryHasOps $Entry
+    $opsCmd = 'pwsh -NoProfile -File "' + (Join-Path $PSScriptRoot 'dossier-opsend.ps1').Replace('\', '/') + '"'
+    $groups = Set-OpsHook $groups $ops "$opsCmd -On Start" 'startup|resume'
     $s.hooks.SessionStart = $groups
+
+    $groups = @(); if ($s.hooks.Contains('SessionEnd')) { $groups = @($s.hooks.SessionEnd | Where-Object { $null -ne $_ }) }
+    $groups = Set-OpsHook $groups $ops "$opsCmd -On End" '' 10
+    if ($groups.Count) { $s.hooks.SessionEnd = $groups } elseif ($s.hooks.Contains('SessionEnd')) { $s.hooks.Remove('SessionEnd') }
 
     $cmd = (Get-DsrShellGuardCommand) + ' -WorkspaceRoot "' + $reg.WorkspaceRoot.Replace('\', '/') + '"'
     $groups = @(); if ($s.hooks.Contains('PreToolUse')) { $groups = @($s.hooks.PreToolUse | Where-Object { $null -ne $_ }) }
@@ -437,6 +492,7 @@ function Invoke-Plan {
         Sync-Settings $e
         Sync-HomeClaudeMd $e
         Sync-SharedSkills $e
+        Sync-OpsSkill $e
         if ($e.Kind -ne 'firm') {
             $md = Join-Path $e.Roots[0] 'CLAUDE.md'
             if (-not (Test-DsrScoped $md)) { $t = Expand-Template "$($e.Kind).CLAUDE.md" $e; Step "create $md from template" { Write-DsrScoped $md $t } $md -Content $t }

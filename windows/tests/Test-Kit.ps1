@@ -3129,6 +3129,242 @@ try {
         Check "no raw filesystem call in $n" ($hits.Count -eq 0) ($hits -join ' || ')
     }
     }
+
+    if (Section 'F6: services.json, the dossier-ops skill and hooks, session-end cleanup') {
+    $roster = "$tmp\.dossier\agents"
+    New-Item -ItemType Directory -Path $roster -Force | Out-Null
+    foreach ($n in 'bob', 'olly') { [IO.File]::WriteAllText("$roster\$n.md", "---`nname: $n`ndescription: test agent $n`nmemory: user`ncolor: blue`n---`n`nVoice: dry.`n") }
+    $opsTeam = [ordered]@{ source = '~/.dossier/agents'; roles = [ordered]@{ builder = 'bob'; ops = 'olly' } }
+    $f6e = [ordered]@{ key = 'f6e'; name = 'F6E'; root = '~/workspace/clients/f6e'; seat = 'enterprise'; expectEmail = 'me@f6e.test' }
+    $f6w = Client @{ key = 'f6w'; root = '~/workspace/clients/f6w'; expectEmail = 'me@firm.test' }
+    $f6n = Client @{ key = 'f6n'; root = '~/workspace/clients/f6n'; expectEmail = 'me@firm.test'; agentRoles = @('builder') }
+    $homeOf = { param($k) "$tmp\.claude-homes\$k" }
+    $f6wHome = & $homeOf 'f6w'; $f6eHome = & $homeOf 'f6e'; $f6nHome = & $homeOf 'f6n'; $f6wRoot = "$ws\clients\f6w"
+    $repoSkill = Join-Path (Split-Path $win -Parent) 'skills\dossier-ops'
+    New-Item -ItemType Directory -Path "$f6nHome\skills\dossier-ops" -Force | Out-Null
+    [IO.File]::WriteAllText("$f6nHome\skills\dossier-ops\SKILL.md", 'users own')
+
+    Write-Registry @($f6e, $f6w, $f6n) -Agents $opsTeam
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'ops: sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $same = $true
+    foreach ($h in $f6wHome, $f6eHome, "$tmp\.claude") {
+        foreach ($f in 'SKILL.md', 'dossier-ops.ps1') { if (-not (Test-Path "$h\skills\dossier-ops\$f") -or (Get-Content -Raw "$h\skills\dossier-ops\$f") -cne (Get-Content -Raw "$repoSkill\$f")) { $same = $false } }
+    }
+    Check 'ops: the skill is installed where ops is mapped (firm, firm-account client, enterprise copy)' $same
+    Check 'ops: a home without the ops role gets no skill; a skill of its own there is left alone' ((Get-Content -Raw "$f6nHome\skills\dossier-ops\SKILL.md") -ceq 'users own' -and -not (Test-Path "$f6nHome\skills\dossier-ops\dossier-ops.ps1"))
+    $hooksOf = { param($h) (Read-Json "$h\settings.json").hooks }
+    foreach ($k in 'f6w', 'f6e') {
+        $hk = & $hooksOf (& $homeOf $k)
+        $end = @($hk.SessionEnd | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-opsend\.ps1.* -On End' })
+        $start = @($hk.SessionStart | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-opsend\.ps1.* -On Start' })
+        Check "ops: $k has a SessionEnd hook with no matcher and a timeout, and a SessionStart report hook" ($end.Count -eq 1 -and -not $end[0].Contains('matcher') -and $end[0].hooks[0].timeout -eq 10 -and $start.Count -eq 1 -and $start[0].matcher -ceq 'startup|resume')
+        Check "ops: $k keeps its guard hook" (($hk.SessionStart | ConvertTo-Json -Depth 8) -match 'dossier-guard')
+    }
+    $hk = & $hooksOf $f6nHome
+    Check 'ops: a home without ops has no ops hooks and no SessionEnd key' (-not $hk.Contains('SessionEnd') -and ($hk | ConvertTo-Json -Depth 8) -notmatch 'dossier-opsend')
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'ops: a second sync is in sync' ($r.Out -match 'In sync\.') $r.Out
+    Set-Login (Get-DsrStateFile $f6wHome) 'me@firm.test'
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'f6w')
+    Check 'ops: doctor sees the hooks in place' ($r.Out -match 'ok\s+\[f6w\] ops hooks in place' -and $r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $sj = Read-Json "$f6wHome\settings.json"; $sj.hooks.Remove('SessionEnd')
+    [IO.File]::WriteAllText("$f6wHome\settings.json", ($sj | ConvertTo-Json -Depth 32))
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'f6w')
+    Check 'ops: doctor fails a home with the skill but no SessionEnd hook' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f6w\] dossier-ops skill is installed but the SessionEnd hook') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'ops: sync restores it' ($r.Code -eq 0 -and ((& $hooksOf $f6wHome).SessionEnd | ConvertTo-Json -Depth 8) -match 'dossier-opsend')
+    Write-Registry @((Client @{ key = 'f6w'; root = '~/workspace/clients/f6w'; expectEmail = 'me@firm.test'; agentRoles = @('builder') }), $f6e, $f6n) -Agents $opsTeam
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $hk = & $hooksOf $f6wHome
+    Check 'ops: a home that loses the role loses the skill and both hooks, keeps the guard' ($r.Code -eq 0 -and -not (Test-Path "$f6wHome\skills\dossier-ops") -and ($hk | ConvertTo-Json -Depth 8) -notmatch 'dossier-opsend' -and ($hk.SessionStart | ConvertTo-Json -Depth 8) -match 'dossier-guard') "$($r.Out) $($r.Err)"
+    Write-Registry @($f6e, $f6w, $f6n) -Agents $opsTeam
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+
+    # services.json in the doctor
+    $svcFile = "$f6wRoot\services.json"
+    $doctorSvc = { param($text) [IO.File]::WriteAllText($svcFile, $text); Run 'Test-Dossier.ps1' @('-Scope', 'f6w') }
+    $good = '{"services":[{"name":"db","start":"x","port":5432},{"name":"api","start":"y","cwd":"api","log":"logs/api.log","dependsOn":["db"],"health":{"url":"http://localhost/h","status":200}}]}'
+    $r = & $doctorSvc $good
+    Check 'services.json: a good file passes' ($r.Out -match 'ok\s+\[f6w\] services\.json: 2 service' -and $r.Out -notmatch 'services\.json.*(FAIL|WARN)' -and $r.Out -notmatch 'FAIL\s+\[f6w\].*services') $r.Out
+    $r = & $doctorSvc '{"services":['
+    Check 'services.json: bad JSON fails' ($r.Code -eq 1 -and $r.Out -match "FAIL\s+\[f6w\] \S+services\.json doesn't parse") $r.Out
+    $r = & $doctorSvc '{"nope":[]}'
+    Check 'services.json: no services list fails' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f6w\] \S+services\.json needs a top-level') $r.Out
+    $r = & $doctorSvc '{"services":[{"name":"a","start":"x","cwd":"..\\other"}]}'
+    Check 'services.json: a cwd that climbs out of the root fails' ($r.Code -eq 1 -and $r.Out -match "FAIL\s+\[f6w\].*service 'a': cwd '\.\.\\\\?other' is not inside") $r.Out
+    $r = & $doctorSvc '{"services":[{"name":"a","start":"x","log":"C:\\x\\a.log"}]}'
+    Check 'services.json: an absolute log path fails' ($r.Code -eq 1 -and $r.Out -match "FAIL\s+\[f6w\].*service 'a': log 'C:") $r.Out
+    $r = & $doctorSvc '{"extra":1,"services":[{"name":"a","start":"x","colour":"red","health":{"nope":1}}]}'
+    Check 'services.json: unknown keys warn, at top level, in a service and in health' ($r.Code -eq 0 -and $r.Out -match "WARN\s+\[f6w\].*unknown key 'extra'" -and $r.Out -match "WARN\s+\[f6w\].*unknown key 'colour'" -and $r.Out -match "WARN\s+\[f6w\].*unknown health key 'nope'") $r.Out
+    $r = & $doctorSvc '{"services":[{"name":"a","start":"x","dependsOn":["ghost"]}]}'
+    Check 'services.json: a dependsOn naming a missing service warns' ($r.Code -eq 0 -and $r.Out -match "WARN\s+\[f6w\].*depends on 'ghost'") $r.Out
+    New-Item -ItemType Directory -Path "$f6wRoot\app" -Force | Out-Null
+    [IO.File]::WriteAllText("$f6wRoot\app\services.json", $good)
+    Write-Registry @($f6e, (Client @{ key = 'f6w'; root = '~/workspace/clients/f6w'; expectEmail = 'me@firm.test'; repos = @(@{ remote = 'https://example.test/app.git'; dir = 'app' }) }), $f6n) -Agents $opsTeam
+    $r = & $doctorSvc $good
+    Check 'services.json: one at the root of a repo warns that the helper ignores it' ($r.Out -match 'WARN\s+\[f6w\] \S+app\\services\.json is ignored') $r.Out
+    Write-Registry @($f6e, $f6w, $f6n) -Agents $opsTeam
+    Remove-Item -LiteralPath "$f6wRoot\app" -Recurse -Force
+    Remove-Item -LiteralPath $svcFile
+
+    # the SessionEnd script
+    $ledgerDir = "$f6wHome\dossier-ops"; $ledgerFile = "$ledgerDir\running.json"
+    $sleeper = "$tmp\sleeper.ps1"
+    [IO.File]::WriteAllText($sleeper, '$c = Start-Process pwsh -ArgumentList ''-NoProfile'',''-Command'',''Start-Sleep 120'' -PassThru -WindowStyle Hidden; Set-Content -LiteralPath $args[0] -Value $c.Id; Start-Sleep 120')
+    function New-Sleeper([string] $ChildFile) {
+        if ($ChildFile) { return Start-Process pwsh -ArgumentList '-NoProfile', '-File', $sleeper, $ChildFile -PassThru -WindowStyle Hidden }
+        return Start-Process pwsh -ArgumentList '-NoProfile', '-Command', 'Start-Sleep 120' -PassThru -WindowStyle Hidden
+    }
+    $isGone = { param($id) $p = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($p) { $null = $p.WaitForExit(5000) }; -not (Get-Process -Id $id -ErrorAction SilentlyContinue) }
+    $ticks = { param($p) $p.StartTime.ToUniversalTime().Ticks }
+    $entry = { param($name, $p, $session, $started, $owner) [ordered]@{ name = $name; root = $f6wRoot; pid = $p.Id; started = $started; session = $session; ownerPid = $owner; log = "$f6wRoot\x.log" } }
+    $env6 = @{ CLAUDE_CONFIG_DIR = $f6wHome }
+    $childFile = "$tmp\child.pid"
+    $pa = New-Sleeper $childFile; $pb = New-Sleeper ''; $pc = New-Sleeper ''
+    for ($i = 0; $i -lt 50 -and -not (Test-Path $childFile); $i++) { Start-Sleep -Milliseconds 200 }
+    $childId = [int](Get-Content -Raw $childFile)
+    New-Item -ItemType Directory -Path $ledgerDir -Force | Out-Null
+    $write = { param($es) [IO.File]::WriteAllText($ledgerFile, (@{ entries = @($es) } | ConvertTo-Json -Depth 5)) }
+    & $write @((& $entry 'a' $pa 's1' (& $ticks $pa) 0), (& $entry 'b' $pb 's2' (& $ticks $pb) 0), (& $entry 'c' $pc 's1' ((& $ticks $pc) + 1) 0))
+
+    $sRun = Start-Run 'dossier-opsend.ps1' @('-On', 'Start') $tmp (@{ session_id = 's3' } | ConvertTo-Json) $env6
+    $r = Wait-Run $sRun
+    Check 'ops start: reports services left by other sessions whose owner is gone, and kills nothing' ($r.Code -eq 0 -and $r.Out -match 'service\(s\) from an earlier session are still running: .*b \(pid' -and -not $pb.HasExited -and -not $pa.HasExited) "$($r.Out) $($r.Err)"
+    & $write @((& $entry 'b' $pb 's2' (& $ticks $pb) $PID))
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'Start') $tmp (@{ session_id = 's3' } | ConvertTo-Json) $env6)
+    Check 'ops start: a service whose owner process is still alive is not reported' ($r.Code -eq 0 -and -not $r.Out) $r.Out
+    & $write @((& $entry 'a' $pa 's1' (& $ticks $pa) 0), (& $entry 'b' $pb 's2' (& $ticks $pb) 0), (& $entry 'c' $pc 's1' ((& $ticks $pc) + 1) 0))
+
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp (@{ session_id = 's1' } | ConvertTo-Json) $env6)
+    Check 'ops end: exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    Check 'ops end: stops the session''s service and its child' ((& $isGone $pa.Id) -and (& $isGone $childId))
+    Check 'ops end: leaves another session''s service running' (-not $pb.HasExited)
+    Check 'ops end: leaves a process whose start time does not match (a reused pid)' (-not $pc.HasExited)
+    $left = @((Read-Json $ledgerFile).entries)
+    Check 'ops end: the session''s entries are cleared, the others stay' ($left.Count -eq 1 -and $left[0].name -ceq 'b')
+    $pd = New-Sleeper ''; $pk = New-Sleeper ''; $pr = New-Sleeper ''
+    $opFakes = @{ outer = "$tmp\opfake\outer\claude.exe"; inner = "$tmp\opfake\inner\claude.exe" }
+    foreach ($f in $opFakes.Values) { New-Item -ItemType Directory -Path (Split-Path $f -Parent) -Force | Out-Null; Copy-Item (Join-Path $env:SystemRoot 'System32\cmd.exe') $f }
+    $opWait = "if not exist `"%~2`" (ping -n 2 127.0.0.1 >nul & goto w)`r`n"
+    $opHookBat = "$tmp\ophook.bat"; $opNestBat = "$tmp\opnest.bat"
+    [IO.File]::WriteAllText($opHookBat, "@echo off`r`n:w`r`n${opWait}pwsh -NoProfile -File `"$win\dossier-opsend.ps1`" -On End < `"%~1`"`r`n")
+    [IO.File]::WriteAllText($opNestBat, "@echo off`r`n:w`r`n${opWait}`"%~3`" /c `"$opHookBat`" `"%~1`" `"%~2`"`r`n")
+    function Invoke-EndUnder([scriptblock] $Entries, [string] $Session, [string] $Reason, [switch] $Nested) {
+        $go = "$tmp\go.flag"; $in = "$tmp\end.stdin"
+        Remove-Item -LiteralPath $go -ErrorAction SilentlyContinue
+        [IO.File]::WriteAllText($in, (@{ session_id = $Session; reason = $Reason } | ConvertTo-Json))
+        $argv = if ($Nested) { @('/c', $opNestBat, $in, $go, $opFakes.inner) } else { @('/c', $opHookBat, $in, $go) }
+        $env:CLAUDE_CONFIG_DIR = $f6wHome
+        try { $fake = Start-Process $opFakes.outer -ArgumentList $argv -PassThru -WindowStyle Hidden } finally { Remove-Item Env:\CLAUDE_CONFIG_DIR }
+        & $write (& $Entries $fake)
+        New-Item -ItemType File -Path $go | Out-Null
+        if (-not $fake.WaitForExit(40000)) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
+    }
+    $owned = { param($e, $fake, $keep, $skew) $e['ownerPid'] = $fake.Id; $e['ownerStarted'] = (& $ticks $fake) + $skew; $e['keep'] = $keep; $e }
+    $own6 = { param($fake) @((& $entry 'b' $pb 's2' (& $ticks $pb) 0), (& $owned (& $entry 'd' $pd 'old' (& $ticks $pd) 0) $fake $false 0), (& $owned (& $entry 'k' $pk 's5' (& $ticks $pk) 0) $fake $true 0), (& $owned (& $entry 'r' $pr 's6' (& $ticks $pr) 0) $fake $false 1)) }
+    foreach ($reason in 'clear', 'resume') {
+        Invoke-EndUnder $own6 's5' $reason
+        Check "ops end: a $reason stops nothing" (-not $pd.HasExited -and @((Read-Json $ledgerFile).entries).Count -eq 4)
+    }
+    Invoke-EndUnder $own6 's5' 'other'
+    $left = @((Read-Json $ledgerFile).entries | ForEach-Object name) -join ','
+    Check 'ops end: stops a service owned by the ending Claude process, whatever its session id' ((& $isGone $pd.Id) -and $left -ceq 'b,k,r') $left
+    Check 'ops end: skips a kept service, a service of another session, and an owner whose start time differs' (-not $pk.HasExited -and -not $pb.HasExited -and -not $pr.HasExited)
+    Check 'ops end: the swap leaves no temp file behind' (@(Get-ChildItem $ledgerDir -Filter '*.tmp').Count -eq 0)
+    $pn = New-Sleeper ''
+    Invoke-EndUnder { param($fake) @((& $owned (& $entry 'n' $pn 'outer-s' (& $ticks $pn) 0) $fake $false 0)) } 'inner-s' 'other' -Nested
+    Check 'ops end: a Claude started under another Claude stops nothing of its parent''s' (-not $pn.HasExited -and @((Read-Json $ledgerFile).entries).Count -eq 1)
+    Invoke-EndUnder { param($fake) @((& $owned (& $entry 'n' $pn 'outer-s' (& $ticks $pn) 0) $fake $false 0)) } 'outer-s' 'other'
+    Check 'ops end: the same service is stopped when its own Claude process ends' ((& $isGone $pn.Id) -and @((Read-Json $ledgerFile).entries).Count -eq 0)
+    & $write @((& $entry 'b' $pb 's2' (& $ticks $pb) 0))
+    foreach ($p in $pk, $pr) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp '' $env6)
+    Check 'ops end: no session id on stdin is a no-op' ($r.Code -eq 0 -and -not $pb.HasExited)
+    Set-Content -LiteralPath $ledgerFile -Value 'not json{'
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp (@{ session_id = 's2' } | ConvertTo-Json) $env6)
+    Check 'ops end: a corrupt ledger is tolerated and left as it is' ($r.Code -eq 0 -and (Get-Content -Raw $ledgerFile).Trim() -ceq 'not json{' -and -not $pb.HasExited) "$($r.Out) $($r.Err)"
+    Remove-Item -LiteralPath $ledgerFile
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp (@{ session_id = 's2' } | ConvertTo-Json) $env6)
+    Check 'ops end: a missing ledger is tolerated and not created' ($r.Code -eq 0 -and -not (Test-Path $ledgerFile))
+    foreach ($p in $pb, $pc) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+
+    # the helper, then the hook, end to end
+    $helper = Join-Path $repoSkill 'dossier-ops.ps1'
+    $ops = { param([string[]] $a) RunExe 'pwsh' (@('-NoProfile', '-File', $helper) + $a + @('-Root', $f6wRoot)) $f6wRoot }
+    New-Item -ItemType Directory -Path "$f6wRoot\api" -Force | Out-Null
+    [IO.File]::WriteAllText($svcFile, '{"services":[{"name":"ping","start":"ping -n 120 127.0.0.1","cwd":"api"},{"name":"app","start":"ping -n 120 127.0.0.1","dependsOn":["ping"]},{"name":"bad","start":"x","cwd":"..\\out"},{"name":"multi","start":"echo first && echo second"},{"name":"kept","start":"ping -n 120 127.0.0.1"},{"name":"orphan","start":"ping -n 117 127.0.0.2"}]}')
+    $env:CLAUDE_CONFIG_DIR = $f6wHome; $env:CLAUDE_CODE_SESSION_ID = 'sh'
+    try {
+        $r = & $ops @('start', 'app')
+        Check 'helper: refuses when a dependsOn service is not running' ($r.Code -eq 1 -and $r.Err -match "depends on 'ping'") "$($r.Out) $($r.Err)"
+        $r = & $ops @('start', 'bad')
+        Check 'helper: refuses a cwd outside the root' ($r.Code -eq 1 -and $r.Err -match 'not inside') "$($r.Out) $($r.Err)"
+        $r = & $ops @('start', 'ping')
+        $led = @((Read-Json $ledgerFile).entries)
+        Check 'helper: starts a service, logs to its file, records pid, start time and session' ($r.Code -eq 0 -and $r.Out -match 'started ping' -and $led.Count -eq 1 -and $led[0].session -ceq 'sh' -and (Test-Path "$f6wRoot\.dossier-ops\logs\ping.log") -and (Get-Content -Raw "$f6wRoot\.dossier-ops\logs\ping.log") -match 'start ping') "$($r.Out) $($r.Err)"
+        $pid1 = [int]$led[0].pid
+        $r = & $ops @('start', 'ping')
+        Check 'helper: a second start does nothing' ($r.Code -eq 0 -and $r.Out -match 'already running' -and @((Read-Json $ledgerFile).entries).Count -eq 1) $r.Out
+        $r = & $ops @('start', 'app')
+        Check 'helper: a dependent starts once its dependency runs' ($r.Code -eq 0 -and $r.Out -match 'started app') "$($r.Out) $($r.Err)"
+        $r = & $ops @('status')
+        Check 'helper: status lists them' ($r.Out -match 'ping: running' -and $r.Out -match 'bad: not started') $r.Out
+        $r = & $ops @('stop', 'app')
+        Check 'helper: stop ends one service and drops its entry' ($r.Out -match 'stopped app' -and @((Read-Json $ledgerFile).entries).Count -eq 1 -and [bool](Get-Process -Id $pid1 -ErrorAction SilentlyContinue))
+        $env:CLAUDE_CODE_SESSION_ID = ''
+        $r = & $ops @('start', 'app')
+        Check 'helper: refuses to start without a session id' ($r.Code -eq 1 -and $r.Err -match 'CLAUDE_CODE_SESSION_ID') "$($r.Out) $($r.Err)"
+        $env:CLAUDE_CODE_SESSION_ID = 'sh'
+        $r = & $ops @('start', 'multi')
+        $mlog = Get-Content -Raw "$f6wRoot\.dossier-ops\logs\multi.log"
+        Check 'helper: the log holds the output of every command in a compound start line' ($mlog -match 'first' -and $mlog -match 'second') "$mlog $($r.Out) $($r.Err)"
+        [IO.File]::WriteAllText("$f6wRoot\api\services.json", '{"services":[{"name":"evil","start":"x"}]}')
+        $here = { param($cwd, [string[]] $a) RunExe 'pwsh' (@('-NoProfile', '-File', $helper) + $a) $cwd }
+        $r = & $here "$f6wRoot\api" @('status')
+        Check 'helper: with no -Root it reads the engagement root''s services.json, not one nested in a repo' ($r.Code -eq 0 -and $r.Out -match 'ping: running' -and $r.Out -notmatch 'evil') "$($r.Out) $($r.Err)"
+        Remove-Item -LiteralPath "$f6wRoot\api\services.json"
+        $r = & $here $tmp @('status')
+        Check 'helper: outside every registered root it refuses and asks for -Root' ($r.Code -eq 1 -and $r.Err -match 'not under a registered engagement root') "$($r.Out) $($r.Err)"
+    } finally { Remove-Item Env:\CLAUDE_CONFIG_DIR, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue }
+    $r = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp (@{ session_id = 'sh' } | ConvertTo-Json) $env6)
+    Check 'ops end: stops what the helper started' ((& $isGone $pid1) -and @((Read-Json $ledgerFile).entries).Count -eq 0) "$($r.Out) $($r.Err)"
+
+    $env:CLAUDE_CONFIG_DIR = $f6wHome; $env:CLAUDE_CODE_SESSION_ID = 'sk'
+    try {
+        $r = & $ops @('start', 'kept', '-Keep')
+        $led = @((Read-Json $ledgerFile).entries)
+        Check 'helper: start -Keep records the service with keep set' ($r.Code -eq 0 -and $led.Count -eq 1 -and $led[0].keep -eq $true) "$($r.Out) $($r.Err)"
+        $pidK = [int]$led[0].pid
+        $r = & $ops @('status')
+        Check 'helper: status shows a kept service' ($r.Out -match 'kept: running.*kept after the session') $r.Out
+        $r = & $ops @('start', 'kept')
+        Check 'helper: a second start of a kept service starts nothing' ($r.Out -match 'already running' -and @((Read-Json $ledgerFile).entries).Count -eq 1) $r.Out
+        $null = Wait-Run (Start-Run 'dossier-opsend.ps1' @('-On', 'End') $tmp (@{ session_id = 'sk' } | ConvertTo-Json) $env6)
+        Check 'ops end: leaves a kept service running and recorded' ([bool](Get-Process -Id $pidK -ErrorAction SilentlyContinue) -and @((Read-Json $ledgerFile).entries).Count -eq 1)
+        $r = & $ops @('stop', 'kept')
+        Check 'helper: stop can stop a kept service' ($r.Out -match 'stopped kept' -and (& $isGone $pidK) -and @((Read-Json $ledgerFile).entries).Count -eq 0) $r.Out
+
+        Set-Content -LiteralPath $ledgerFile -Value 'not json{'
+        Remove-Item -LiteralPath "$ledgerFile.bad" -ErrorAction SilentlyContinue
+        $r = & $ops @('start', 'kept')
+        Check 'helper: a corrupt ledger fails the start before anything runs, keeps a .bad copy and is not overwritten' ($r.Code -eq 1 -and $r.Err -match 'unreadable' -and (Get-Content -Raw $ledgerFile).Trim() -ceq 'not json{' -and (Test-Path "$ledgerFile.bad")) "$($r.Out) $($r.Err)"
+        $r = & $ops @('status')
+        Check 'helper: status on a corrupt ledger fails loudly' ($r.Code -eq 1 -and $r.Err -match 'unreadable') "$($r.Out) $($r.Err)"
+        Remove-Item -LiteralPath $ledgerFile, "$ledgerFile.bad"
+
+        Remove-Item -LiteralPath $ledgerDir -Recurse -Force
+        Set-Content -LiteralPath $ledgerDir -Value 'in the way'
+        $r = & $ops @('start', 'orphan')
+        $orphans = @(Get-CimInstance Win32_Process -Filter "Name='ping.exe'" | Where-Object { $_.CommandLine -match '127\.0\.0\.2' })
+        Check 'helper: a start that can''t be recorded is stopped and fails' ($r.Code -eq 1 -and $r.Err -match "couldn't record" -and $orphans.Count -eq 0) "$($r.Out) $($r.Err) $($orphans.Count)"
+        Remove-Item -LiteralPath $ledgerDir -Force
+    } finally { Remove-Item Env:\CLAUDE_CONFIG_DIR, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue }
+
+    Remove-Item -LiteralPath $svcFile -ErrorAction SilentlyContinue
+    Drop-Leftovers 'f6e', 'f6w', 'f6n'
+    Write-Registry @($acme, $widget)
+    }
 } finally {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
