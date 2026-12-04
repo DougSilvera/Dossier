@@ -58,7 +58,7 @@ $printer = '(?i)^(echo|printf|Write-Host|Write-Output|grep|rg|Select-String)(\.e
 $shellWord = '(?i)^(.*[\\/])?(sh|bash|zsh|dash|pwsh|powershell|cmd|wsl|iex|Invoke-Expression)(\.exe)?$'
 $wrapper = '(?i)^(.*[\\/])?(sudo|command|exec|nohup|time|env|xargs)(\.exe)?$'
 $interpreter = '(?i)^(.*[\\/])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?$'
-$shellOut = '(?i)os\.(system|popen|exec|spawn)|subprocess|popen|pty\.spawn|child_process|execSync|spawnSync|shell_exec|passthru|proc_open|Open3|\bsystem\s*\(|\bexec\s*\(|\bqx\b|%x[^\w\s]|`'
+$shellOut = '(?i)os\.(system|popen|exec|spawn)|subprocess|popen|pty\.spawn|child_process|execSync|spawnSync|shell_exec|passthru|proc_open|Open3|\b(?:system|spawn|exec)\s*(?:["''($]|qw\b)|\bqx\b|%x[^\w\s]|`'
 $searcher = '(?i)^(.*[\\/])?(grep|egrep|fgrep|rg|sed|Select-String|sls)(\.exe)?$'
 $sedCmd = '(?:(?:\d+|\$|/(?:[^/\\]|\\.)*/)(?:\s*,\s*(?:\d+|\$|/(?:[^/\\]|\\.)*/))?\s*!?\s*)?(?:[pdPDnNgGhHxlq=]|s(?<d>[^\s\w\\])(?:(?!\k<d>)[^\\]|\\.)*\k<d>(?:(?!\k<d>)[^\\]|\\.)*\k<d>[gpiImM0-9]*)'
 # A sed script the guard may hide: only addresses, s/// without the e or w flag, and commands
@@ -82,7 +82,12 @@ function Hide-HeredocBody([string] $Command) {
     if ($in.tool_name -ne 'Bash') { return $Command }
     $quoted = '\\[\s\S]|\$''(?:[^''\\]|\\[\s\S])*''|"(?:[^"\\]|\\[\s\S])*"|''[^'']*'''
     $scan = [regex]"$quoted|(?<![^\s;&|(])#[^\n]*|(?<!<)<<(?!<)(?<dash>-?)[ \t]*(?:(?:'(?<q>[^']+)'|`"(?<q>[^`"\\$``]+)`"|\\(?<q>[\w.-]+)|(?<u>[\w.-]+))(?=[\s;&|<>()]|$))?|[;&|()]|\n"
-    $unsure = '\$[({\[]|[<>@!+*?]\(|\(\(|`|(^|[\s;&|(])(\{|do|then|else|elif)(?=\s|$)'
+    $unsure = '\$[({\[]|[<>@!+*?]\(|\(\(|`|(^|[\s;&|(])(\{|do|then|else|elif|case|alias|function)(?=\s|$)|>\s*(?:\S*[/\\])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)|(^|[\s;&|(])(cp|mv|ln|install)\s[^;&|\n]*[\s/\\](python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)'
+    # A function definition f() { } is told apart from quoted text and comments, unless a quote is its name.
+    $isUnsure = { param($s)
+        $s -match $unsure -or ($s -replace '["''\\]', '') -match $unsure -or
+        [regex]::Replace($s, "$quoted|(?<![^\s;&|(])#[^\n]*", { param($m) if ($m.Value[0] -ne '#' -and $s.Substring($m.Index + $m.Length) -match '^\s*\(') { $m.Value } else { ' ' } }) -match '[\w"'']\s*\(\s*\)'
+    }
     $pending = @(); $cut = @(); $sep = 0; $pos = 0; $shown = ''; $depth = 0
     while ($pos -lt $Command.Length) {
         $m = $scan.Match($Command, $pos)
@@ -119,7 +124,7 @@ function Hide-HeredocBody([string] $Command) {
                 if ($end -lt 0) { return $Command }
                 $body = $Command.Substring($pos, $end - $pos)
                 # Any pipe out of it can run what it prints (| sh, | source /dev/stdin, | while read).
-                if ($h.Ok -and $rest -notmatch '\|' -and $body -notmatch $shellOut -and $shown -notmatch $unsure) { $cut += , @($pos, $end) }
+                if ($h.Ok -and $rest -notmatch '\|' -and $body -notmatch $shellOut -and -not (& $isUnsure $shown)) { $cut += , @($pos, $end) }
                 else { $shown += $body }
                 $nl = $Command.IndexOf("`n", $end); $pos = if ($nl -lt 0) { $Command.Length } else { $nl + 1 }
                 $shown += $Command.Substring($end, $pos - $end)
@@ -191,7 +196,8 @@ function Hide-Pattern([string] $Command) {
             if ($v -cmatch '^-[a-dg-zA-Z]*[ef]$') { $next = if ($v[-1] -ceq 'e') { 'pattern' } else { 'skip' } }
             continue
         }
-        elseif ($v.StartsWith('-')) { if ($v -cmatch '^-[ABCmgtT]$' -or ($v -notmatch '=' -and (& $isLong $v 'glob', 'iglob', 'type', 'type-not', 'max-count', 'exclude-from', 'ignore-file', 'pre'))) { $next = 'skip' }; continue }
+        elseif ($v.StartsWith('-')) { if ($v -cmatch '^-[ABCDdmgtT]$' -or ($v -notmatch '=' -and (& $isLong $v 'glob', 'iglob', 'type', 'type-not', 'max-count', 'exclude-from', 'ignore-file', 'pre'))) { $next = 'skip' }; continue }
+        elseif ($v -cmatch '^["'']-') { continue }
         elseif (-not $given) { $mask = $true; $given = $true }
         $plain = $v -replace ($esc + '[\s\S]'), ''
         if (-not $mask -or $plain -notmatch '["'']' -or ($plain -replace '"[^"]*"|''[^'']*''', '') -match '[<>]' -or $v -match '\$\(|`') { continue }
@@ -199,6 +205,37 @@ function Hide-Pattern([string] $Command) {
         for ($c = $w.Index; $c -lt $w.Index + $w.Length; $c++) { $chars[$c] = ' ' }
     }
     return [string]::new($chars)
+}
+
+function Get-SearchPaths([string[]] $W, [bool] $Rg) {
+    # The words of a grep or rg command that can be paths: not options, option values or the
+    # pattern. An option the guard doesn't know takes the next word as its value, so that word
+    # is never a path.
+    $value = if ($Rg) { 'ACEefgjMmrtTd' } else { 'ABCDdefm' }
+    $flag = if ($Rg) { 'abcFhHiIlLnNopPqsSuUvVwxz0' } else { 'EFGPivwxyczZLlonqsbHhrRIaUuTV0123456789' }
+    $longValue = if ($Rg) { 'after-context before-context context encoding regexp file glob iglob jobs max-count max-columns max-depth maxdepth max-filesize replace type type-not type-add type-clear threads sort sortr color colors pre pre-glob path-separator ignore-file engine context-separator field-context-separator field-match-separator dfa-size-limit regex-size-limit hyperlink-format generate' } else { 'regexp file include exclude exclude-from exclude-dir max-count after-context before-context context label binary-files devices directories group-separator' }
+    $longFlag = if ($Rg) { 'hidden no-ignore no-ignore-vcs no-ignore-dot no-ignore-global no-ignore-parent no-ignore-files no-ignore-exclude no-messages no-heading heading line-number no-line-number with-filename no-filename count count-matches files-with-matches files-without-match files type-list fixed-strings ignore-case smart-case case-sensitive word-regexp line-regexp invert-match only-matching quiet text binary follow null column no-column json stats trim pretty vimgrep multiline multiline-dotall no-config unrestricted one-file-system sort-files no-unicode pcre2 no-pcre2 crlf null-data passthru no-binary no-follow debug trace version help search-zip no-search-zip byte-offset include-zero block-buffered line-buffered mmap no-mmap auto-hybrid-regex no-require-git require-git glob-case-insensitive no-glob-case-insensitive no-encoding no-pre no-context-separator' } else { 'recursive dereference-recursive ignore-case no-ignore-case invert-match word-regexp line-regexp count color colour files-with-matches files-without-match only-matching quiet silent no-messages byte-offset with-filename no-filename line-number initial-tab null text null-data extended-regexp fixed-strings basic-regexp perl-regexp line-buffered unix-byte-offsets version help' }
+    $longValue = @($longValue -split ' '); $all = $longValue + @($longFlag -split ' ')
+    $paths = [Collections.Generic.List[string]]::new(); $given = $false; $ends = $false; $skip = $false
+    foreach ($t in @($W | Select-Object -Skip 1)) {
+        if ($skip) { $skip = $false; continue }
+        if (-not $ends -and $t -ceq '--') { $ends = $true; continue }
+        if ($ends -or $t.Length -lt 2 -or -not $t.StartsWith('-')) { $paths.Add($t); continue }
+        if ($t.StartsWith('--')) {
+            $n = $t.Substring(2); $attached = $n.EndsWith('~v'); if ($attached) { $n = $n.Substring(0, $n.Length - 2) }
+            $hit = @(if ($n -in $all) { $n } else { $all | Where-Object { $n -and $_.StartsWith($n) } })
+            if ($hit.Count -eq 1 -and $hit[0] -in 'regexp', 'file', 'files', 'type-list') { $given = $true }
+            if (-not $attached -and ($hit.Count -ne 1 -or $hit[0] -in $longValue)) { $skip = $true }
+        }
+        else {
+            for ($k = 1; $k -lt $t.Length; $k++) {
+                if ($value.Contains($t[$k])) { if ($t[$k] -ceq 'e' -or $t[$k] -ceq 'f') { $given = $true }; $skip = $k -eq $t.Length - 1; break }
+                if (-not $flag.Contains($t[$k])) { $skip = $k -eq $t.Length - 1; break }
+            }
+        }
+    }
+    if (-not $given -and $paths.Count) { $paths.RemoveAt(0) }
+    return $paths
 }
 
 function Get-DeleteTargets([string[]] $Tokens, [int] $From, [string] $Verb) {
@@ -445,36 +482,75 @@ try {
     # or PowerShell expands or joins ($ { } ( ) , a quote beside the flag): that word may become -r.
     $glue = '\S*[^\s\w.\-/\\:~="'']\S*'
     $open = if ($ps) { "(?<=(?:[\s`"'\)\]\}]|$glue)-?)" } else { "(?:(?:\\|[`"'])-?|(?<=(?:\s|$glue)-?))" }
-    if ($in.tool_name -notin 'Bash', 'PowerShell' -or ($runText -match '\n' -and $runText -match $(if ($ps) { '\(|@[''"]|\{|<#|,\s*(?:#|\r?\n)' } else { '[(`]|\$[{\[]' }))) { $tail = '[^;|&]*'; $open = '' }
-    $dir = 'dir\b<tail>(<open>-r|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
-    $recursive = '(?i)(^|[\s;|&(])((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=\s|$)|Copy-Item\b<tail><open>-r|cp\s+-[a-zA-Z]*[rR]|grep\s<tail><open>-[a-zA-Z]*[rR]|ls\s<tail><open>-[a-zA-Z]*R|Get-ChildItem\b<tail><open>-r|gci\b<tail><open>-r|<dir>|Select-String\b<tail><open>-r)|["''](?<=[/-][ck]\s*.)<dir>'.Replace('<dir>', $dir).Replace('<tail>', $tail).Replace('<open>', $open)
+    $broad = $false
+    if ($in.tool_name -notin 'Bash', 'PowerShell' -or ($runText -match '\n' -and $runText -match $(if ($ps) { '\(|@[''"]|\{|<#|,\s*(?:#|\r?\n)' } else { '[(`]|\$[{\[]' }))) { $tail = '[^;|&]*'; $open = ''; $broad = $true }
+    # A flag cluster may hold quotes, since Bash joins ls -l"R" into -lR. -Depth (any prefix from -De)
+    # implies -Recurse, and a splatted @name may hold either.
+    $cl = '-(?:[a-zA-Z]|"[a-zA-Z]*"|''[a-zA-Z]*'')*(?:[rR]|"[a-zA-Z]*[rR][a-zA-Z]*"|''[a-zA-Z]*[rR][a-zA-Z]*'')'
+    $dp = 'de(?:p(?:t(?:h)?)?)?(?![A-Za-z])'
+    $sp = '(?<=[\s(])@[A-Za-z_]'
+    $flag = '(?:<open>-(?:r|<dp>)|<sp>)'
+    $dir = 'dir\b<tail>(<flag>|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
+    $verbs = '((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=<e>)|Copy-Item\b<tail>(?:<open>-r|<sp>)|cp\s+<cl>|grep\s<tail>(?:<open><cl>|<open>-[a-zA-Z]*d\s*["'']?rec)|ls\s<tail>(?:<open><cl>|<open>-<dp>|<sp>)|Get-ChildItem\b<tail><flag>|gci\b<tail><flag>|<dir>|Select-String\b<tail><open>-r)'
+    # A quoted command after a shell's -c (sh -c "rg x") is a command too.
+    $recursive = '(?i)(^|[\s;|&(])<v1>|["''](?<=(?:/[ck]|-[a-zA-Z]*[ck]|-Command|\b(?:system|spawn|exec|popen)\s*\(?)\s*.)<v2>'.Replace('<v1>', $verbs.Replace('<e>', '\s|$')).Replace('<v2>', $verbs.Replace('<e>', '[\s"'']|$')).Replace('<dir>', $dir).Replace('<flag>', $flag).Replace('<dp>', $dp).Replace('<sp>', $sp).Replace('<cl>', $cl).Replace('<tail>', $tail).Replace('<open>', $open)
+    # Where the broad form applies, a ; | or & inside quotes doesn't end the command either.
+    $scan = if ($broad) { [regex]::Replace($runText, $(if ($ps) { '"(?:[^"`]|`[\s\S])*"' } else { '"(?:[^"\\]|\\[\s\S])*"' }) + '|''[^'']*''', { param($q) $q.Value -replace '[;|&]', ' ' }) } else { $runText }
     # Text past the cap is too long to match in the hook's time, so it counts as recursive.
     $long = $runText.Length -gt 5000
-    if ($long -or $runText -match $recursive) {
-        $holders = @(foreach ($t in ($shellText -split '[\s"''`;|&()<>,=]+')) {
+    if ($long -or $scan -match $recursive) {
+        $holders = @(foreach ($t in ($shellText -split '[\s"''`;|&()<>,={}]+')) {
             if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
             try { $p = Resolve-DsrPath $t } catch { continue }
             if ($p -and (Test-Path -LiteralPath $p)) { $p }
         })
         # A recursive command runs from the session's folder unless it names an existing folder of
         # its own: not an option's value, a /x switch, a searcher's pattern or a find expression.
-        $segs = @(if (-not $long -and $tail -ne '[^;|&]*') { [regex]::Matches((Expand-HomeVars (Hide-HeredocBody $command)), "(?:$recursive)$tail") })
+        $segs = @(if (-not $long -and -not $broad) { [regex]::Matches((Expand-HomeVars (Hide-HeredocBody $command)), "(?:$recursive)$tail") })
         $own = $segs.Count -gt 0
-        foreach ($m in $segs) {
-            $w = @($m.Value -split '[\s"''`;|&()<>,=]+' | Where-Object { $_ })
-            $search = $w[0] -match '(?i)(^|[\\/])(grep|egrep|fgrep|rg|ag|Select-String|sls)(\.exe)?$' -and -not @($w | Where-Object { $_ -match '(?i)^(-e|-f|--regexp|--file|-Patt|--files$|--type-list$)' }).Count
-            $find = $w[0] -match '(?i)(^|[\\/])find(\.exe)?$'
-            $named = $false
+        # The words of a command that can be paths: not options, an option's value, a /x switch, a
+        # pattern or a find expression. 7z a x.7z with no file after it archives the whole folder,
+        # so $lead words are skipped.
+        $pick = { param([string[]] $w, [bool] $search, [bool] $find, [int] $lead)
             for ($i = 1; $i -lt $w.Count; $i++) {
                 $t = $w[$i]
                 if ($find -and $t -match '^[-!]') { break }
                 if ($t.StartsWith('-') -or $t -match '^(/[A-Za-z?](:\S*)?)+$' -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
                 if ($w[$i - 1] -match '(?i)^((?-i:-[ABCefgmtT])|--(glob|iglob|type|type-not|max-count|exclude|include|exclude-dir|pre|ignore-file)|-(Filter|Include|Exclude|Destination|Depth|Attributes|Pattern|Encoding|Context))$') { continue }
                 if ($search) { $search = $false; continue }
-                try { $p = Resolve-DsrPath (ConvertTo-PathText $t) } catch { continue }
-                if ($p -and (Test-Path -LiteralPath $p)) { $named = $true; break }
+                if ($lead -gt 0) { $lead--; continue }
+                $t
             }
-            if (-not $named) { $own = $false }
+        }
+        $exists = { param($words)
+            foreach ($t in $words) {
+                if ($t -match '^(/[A-Za-z?](:\S*)?)+$' -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
+                try { $p = Resolve-DsrPath (ConvertTo-PathText $t) } catch { continue }
+                if ($p -and (Test-Path -LiteralPath $p)) { return $true }
+            }
+            return $false
+        }
+        foreach ($m in $segs) {
+            $w = @($m.Value -split '[\s"''`;|&()<>,=]+' | Where-Object { $_ })
+            $search = $w[0] -match '(?i)(^|[\\/])(grep|egrep|fgrep|rg|ag|Select-String|sls)(\.exe)?$' -and -not @($w | Where-Object { $_ -match '(?i)^(-e|-f|--regexp|--file|-Patt|--files$|--type-list$)' }).Count
+            $find = $w[0] -match '(?i)(^|[\\/])find(\.exe)?$'
+            $named = & $exists @(& $pick $w $search $find 0)
+            # Read again more strictly; both readings have to find a folder. The words are as the
+            # shell sees them: a redirection's target isn't searched, \-e and line continuations
+            # join up, --opt=value is one word, a backtick command is a $ word. A word that may be
+            # the folder itself ($pwd, ~+, a splat, a command's output) or a brace list that adds
+            # words leaves the folder unknown.
+            $v = [regex]::Replace($m.Value, '\d*[<>]+&?\s*(?:"[^"]*"|''[^'']*''|[^\s;|&<>"'']+)', ' ')
+            $v = $v -replace '(?<![^\s"''])[\\`](?=-)|\\\r?\n|`\r?\n', '' -replace '(?<![^\s"''(])(--[A-Za-z][\w-]*)=(?:"[^"]*"|''[^'']*''|[^\s"''])*', '$1~v'
+            if (-not $ps) { $v = $v.Replace('`', '$') }
+            # Quoted text stays one word and holds no brace expansion. A match that opens on a quote
+            # is a command quoted after -c: its words are the quote's contents.
+            $v = $v -replace '^["'']', ' '
+            $w =@([regex]::Matches($v, '(?:"[^"]*"|''[^'']*''|[^\s"''`;|&()<>,=])+') | ForEach-Object { $_.Value -replace '["'']', '' } | Where-Object { $_ })
+            $paths =@(if ($w[0] -match '(?i)(^|[\\/])(grep|egrep|fgrep|rg)(\.exe)?$') { Get-SearchPaths $w ($w[0] -match '(?i)(^|[\\/])rg(\.exe)?$') }
+                else { & $pick $w ($w[0] -match '(?i)(^|[\\/])(ag|Select-String|sls)(\.exe)?$' -and -not @($w | Where-Object { $_ -match '(?i)^(-Patt|--files$|--type-list$)' }).Count) $find ($w[0] -match '(?i)(^|[\\/])7z(\.exe)?$' ? 2 : 0) })
+            $unknown = ($v -replace '"[^"]*"|''[^'']*''', 'Q') -match '\{[^{}\s]*(?:,|\.\.)' -or @($paths | Where-Object { $_ -match '[$%]|^~[+-]|^@[A-Za-z_]' -or ($ps -and $_ -match '(?i)^(Get-Location|gl|pwd)$') }).Count
+            if (-not ($named -and -not $unknown -and (& $exists $paths))) { $own = $false }
         }
         if (-not $own) { $holders += Resolve-DsrPath $cwd }
         foreach ($p in $holders) {

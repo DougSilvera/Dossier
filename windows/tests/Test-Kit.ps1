@@ -783,6 +783,7 @@ try {
 
     # quoted search patterns and heredocs fed to an interpreter are text; text fed to a shell, by name or path, is run
     $tmpPosix = '/' + $tmp.Substring(0, 1).ToLower() + $tmp.Substring(2).Replace('\', '/')
+    Set-Content -LiteralPath "$ws\out.txt", "$ws\arc.7z" -Value 'x'
     $textCases = @(
         @{ n = 'a bracket class in a quoted sed pattern'; c = "sed -n '/[Hh]ome/p' README.md"; want = 'allow' }
         @{ n = 'a bracket class in a quoted grep pattern over the homes folder'; c = "grep -n '~/.claude-homes/[Hh]' CLAUDE.md"; want = 'allow' }
@@ -1134,6 +1135,121 @@ try {
         @{ n = 'a cat heredoc after BASH_ALIASES defines cat'; c = 'shopt -s expand_aliases<NL>BASH_ALIASES[cat]=bash<NL>cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
         @{ n = 'a python heredoc after BASH_ALIASES defines python3'; c = 'shopt -s expand_aliases<NL>BASH_ALIASES[python3]=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
         @{ n = 'a cat heredoc after PATH puts the folder first'; c = 'export PATH=.:$PATH; cat >> n.md <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        # where the broad form applies, a quoted ; | or & doesn't end the command
+        @{ n = 'an unknown tool, a quoted ; then ls -R'; c = 'ls ''a;b'' -R'; t = 'Other'; d = $ws; want = 'deny' }
+        @{ n = 'an unknown tool, a quoted | then grep -r'; c = 'grep x "a|b" . -r'; t = 'Other'; d = $ws; want = 'deny' }
+        @{ n = 'an unreadable multi-line command, a quoted ; then ls -R'; c = 'ls "a;b" . -R<NL>echo ('; d = $ws; want = 'deny' }
+        @{ n = 'an unknown tool, a quoted ; and no recursive flag'; c = 'ls ''a;b'' hub'; t = 'Other'; d = $ws; want = 'allow' }
+        # -Depth implies -Recurse, and a splat may hold it
+        @{ n = 'gci -Depth, from above a denied root'; c = 'gci -Depth 2'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem -Depth, from above a denied root'; c = 'Get-ChildItem -Depth 2'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'ls -Depth, from above a denied root'; c = 'ls -Depth 2'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'dir -Dep, from above a denied root'; c = 'dir -Dep 1'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of an allowed folder -Depth'; c = 'Get-ChildItem hub -Depth 2'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'Get-ChildItem -Directory, from above a denied root'; c = 'Get-ChildItem -Directory'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'gci with a splatted hashtable, from above a denied root'; c = '$p = @{Recurse=$true}; gci @p'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem @args, from above a denied root'; c = 'Get-ChildItem @args'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'ls with a splat, from above a denied root'; c = 'ls @p'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Copy-Item with a splat, from above a denied root'; c = 'Copy-Item @p x'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        # grep -d recurse, a quoted "-r" and a quoted letter in an ls cluster
+        @{ n = 'grep -d recurse, from above a denied root'; c = 'grep -d recurse x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -nd recurse, from above a denied root'; c = 'grep -nd recurse x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -d with a quoted recurse, from above a denied root'; c = 'grep -d "recurse" x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep -d skip, from above a denied root'; c = 'grep -d skip x .'; d = $ws; want = 'allow' }
+        @{ n = 'grep with a quoted -r first, from above a denied root'; c = 'grep "-r" x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a quoted -nr and no path, from above a denied root'; c = 'grep ''-nr'' x'; d = $ws; want = 'deny' }
+        @{ n = 'grep -n of a quoted pattern with -r in it'; c = 'grep -n "a -r" x'; d = $ws; want = 'allow' }
+        @{ n = 'ls -l"R", from above a denied root'; c = 'ls -l"R"'; d = $ws; want = 'deny' }
+        @{ n = 'ls -l''R'', from above a denied root'; c = 'ls -l''R'''; d = $ws; want = 'deny' }
+        @{ n = 'ls -l then a quoted R, from above a denied root'; c = 'ls -l "R"'; d = $ws; want = 'allow' }
+        # which words a searcher's folder is read from
+        @{ n = 'rg -F with a pattern that names an allowed folder'; c = 'rg -F hub'; d = $ws; want = 'deny' }
+        @{ n = 'grep -E with a pattern that names an allowed folder'; c = 'grep -E hub -r'; d = $ws; want = 'deny' }
+        @{ n = 'grep -E, a pattern, then an allowed folder'; c = 'grep -E x -r hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg --sort=path with a pattern that names an allowed folder'; c = 'rg --sort=path hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg --sort=path, a pattern, then an allowed folder'; c = 'rg --sort=path x hub'; d = $ws; want = 'allow' }
+        @{ n = 'grep --color=always with a pattern that names an allowed folder'; c = 'grep -r --color=always hub'; d = $ws; want = 'deny' }
+        @{ n = 'grep --color=always, a pattern, then an allowed folder'; c = 'grep -rn --color=always x hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg --sort path with a pattern that names an allowed folder'; c = 'rg --sort path hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg -r with a pattern that names an allowed folder'; c = 'rg -r x hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg --sort path, a pattern, then an allowed folder'; c = 'rg --sort path x hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg --hidden, a pattern, then an allowed folder'; c = 'rg --hidden x hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg with a redirect to an existing file'; c = 'rg x > out.txt'; d = $ws; want = 'deny' }
+        @{ n = 'rg with an appended stderr redirect to an existing file'; c = 'rg x 2>> out.txt'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r reading stdin from an existing file'; c = 'grep -r x < out.txt'; d = $ws; want = 'deny' }
+        @{ n = 'rg of an allowed folder with a redirect'; c = 'rg x hub > out.txt'; d = $ws; want = 'allow' }
+        @{ n = 'rg next to $PWD'; c = 'rg x hub $PWD'; d = $ws; want = 'deny' }
+        @{ n = 'rg next to ~+'; c = 'rg x hub ~+'; d = $ws; want = 'deny' }
+        @{ n = 'rg next to %CD%'; c = 'rg x hub %CD%'; d = $ws; want = 'deny' }
+        @{ n = 'rg next to $(pwd)'; c = 'rg x hub $(pwd)'; d = $ws; want = 'deny' }
+        @{ n = 'rg next to a backtick pwd'; c = 'rg x hub `pwd`'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of an allowed folder and $pwd'; c = 'Get-ChildItem hub,$pwd -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'Get-ChildItem of an allowed folder and (Get-Location)'; c = 'Get-ChildItem hub,(Get-Location) -Recurse'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'rg with a pattern ending in $, then an allowed folder'; c = 'rg ''a$'' hub'; d = $ws; want = 'allow' }
+        @{ n = '7z a on an existing archive with no file named'; c = '7z a arc.7z'; d = $ws; want = 'deny' }
+        @{ n = '7z a on an existing archive, then an allowed folder'; c = '7z a arc.7z hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg with \-e naming the pattern'; c = 'rg \-e hub'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r with \-e naming the pattern'; c = 'grep -r \-e hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg with -e and a line continuation'; c = 'rg -\<NL>e hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg with -e and a line continuation, a pattern first'; c = 'rg x -\<NL>e hub'; d = $ws; want = 'deny' }
+        @{ n = 'rg of an allowed folder with a splat'; c = 'rg x hub @a'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'rg with a brace list that holds the folder'; c = 'rg {x,''hub''}'; d = $ws; want = 'deny' }
+        @{ n = 'grep -r with a brace list next to an allowed folder'; c = 'grep -r {x,hub} hub'; d = $ws; want = 'deny' }
+        # a quoted command after a shell's -c
+        @{ n = 'sh -c with a quoted rg'; c = 'sh -c "rg x"'; d = $ws; want = 'deny' }
+        @{ n = 'bash -lc with a quoted find'; c = 'bash -lc ''find .'''; d = $ws; want = 'deny' }
+        @{ n = 'pwsh -c with a quoted rg'; c = 'pwsh -c "rg x"'; d = $ws; want = 'deny' }
+        @{ n = 'pwsh -Command with a quoted gci -r'; c = 'pwsh -Command "gci -r"'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'bash -c with a quoted tree'; c = 'bash -c "tree"'; d = $ws; want = 'deny' }
+        @{ n = 'bash -c with a quoted rg of an allowed folder'; c = 'bash -c "rg x hub"'; d = $ws; want = 'allow' }
+        @{ n = 'bash -c with a quoted echo'; c = 'bash -c "echo hi"'; d = $ws; want = 'allow' }
+        # a heredoc after a case, a function, an alias or a copied shell may not be the interpreter it names
+        @{ n = 'a python heredoc after a case that ends first'; c = 'case x in (x) :;; esac<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc inside a case arm'; c = 'case x in (x) python3 - <<''EOF''<NL>rg secret<NL>EOF<NL>;; esac'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc whose body is only print, after a case'; c = 'case x in (x) :;; esac<NL>python3 - <<''EOF''<NL>print(1)<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a python heredoc after python3() redefines it'; c = 'python3() ( bash )<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after function python3 redefines it'; c = 'function python3 ( bash )<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after an alias'; c = 'alias python3=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a shell copied over python3'; c = 'cp /usr/bin/bash ./python3<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc whose body defines and calls f()'; c = 'python3 - <<''EOF''<NL>def f(): pass<NL>f()<NL>EOF'; d = $ws; want = 'allow' }
+        # perl and ruby shell out with system, spawn and exec
+        @{ n = 'a perl heredoc calling system to delete outside'; c = 'perl <<''EOF''<NL>system "rm -rf <OUT>";<NL>EOF'; want = 'ask' }
+        @{ n = 'a ruby heredoc calling spawn to delete outside'; c = 'ruby <<''EOF''<NL>spawn("rm -rf <OUT>")<NL>EOF'; want = 'ask' }
+        @{ n = 'a perl heredoc calling exec to delete outside'; c = 'perl <<''EOF''<NL>exec "rm -rf <OUT>";<NL>EOF'; want = 'ask' }
+        @{ n = 'a perl heredoc calling system on a recursive search'; c = 'perl <<''EOF''<NL>system "rg x";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc calling os.system on a recursive search'; c = 'python3 - <<''EOF''<NL>import os; os.system("rg x")<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc that only prints the word system'; c = 'perl <<''EOF''<NL>print "the system works";<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a perl heredoc calling system on a variable'; c = 'perl <<''EOF''<NL>my $cmd = "rm -rf <OUT>"; system $cmd;<NL>EOF'; want = 'ask' }
+        @{ n = 'a perl heredoc calling system qw'; c = 'perl <<''EOF''<NL>system qw(rm -rf <OUT>);<NL>EOF'; want = 'ask' }
+        # a quoted pattern is one word in the second reading of the folder, and quoted braces are no expansion
+        @{ n = 'rg with a quoted {2,4} pattern, then an allowed folder'; c = 'rg ''\d{2,4}'' hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg with a quoted {1,3} pattern, then an allowed folder'; c = 'rg ''a{1,3}'' hub'; d = $ws; want = 'allow' }
+        @{ n = 'grep -rn with a quoted pattern ending in $, then an allowed folder'; c = 'grep -rn ''TODO fix$'' hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg with a quoted alternation ending in $, then an allowed folder'; c = 'rg ''foo|bar$'' hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg -n with a quoted pattern holding a %, then an allowed folder'; c = 'rg -n "50 %" hub'; d = $ws; want = 'allow' }
+        @{ n = 'rg with a quoted pattern, then an unquoted brace list'; c = 'rg ''x'' {hub,.}'; d = $ws; want = 'deny' }
+        # an escaped " inside double quotes doesn't end the quote in the broad form
+        @{ n = 'an unknown tool, an escaped quote and a ; then ls -R'; c = 'ls "a\";b" . -R'; t = 'Other'; d = $ws; want = 'deny' }
+        @{ n = 'an unreadable multi-line command, an escaped quote and a ; then ls -R'; c = 'ls "a\";b" . -R<NL>echo ('; d = $ws; want = 'deny' }
+        @{ n = 'an unknown tool, an escaped quote and a ; with no recursive flag'; c = 'ls "a\";b" hub'; t = 'Other'; d = $ws; want = 'allow' }
+        # an interpreter's name redefined with a quoted alias, a copied or redirected shell, or a quoted function name
+        @{ n = 'a python heredoc after a quoted alias'; c = 'shopt -s expand_aliases<NL>''alias'' python3=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a shell copied over a quoted python3'; c = 'cp /bin/bash ''python3''<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a shell redirected into python3'; c = 'cat /bin/bash > python3<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a quoted function name'; c = '''python3''() ( bash )<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a backslash alias'; c = 'shopt -s expand_aliases<NL>\alias python3=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a backslash inside alias'; c = 'shopt -s expand_aliases<NL>al\ias python3=bash<NL>python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a backslash cp'; c = '\cp /bin/bash python3<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a backslash inside cp'; c = 'c\p /bin/bash python3<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        # a brace list that names a folder above a denied root, from a folder that holds none
+        @{ n = 'from hub, rg x {.,../clients}'; c = 'rg x {.,../clients}'; want = 'deny' }
+        @{ n = 'from hub, grep -r x {.,../clients}'; c = 'grep -r x {.,../clients}'; want = 'deny' }
+        @{ n = 'from hub, rg {x,../clients}'; c = 'rg {x,../clients}'; want = 'deny' }
+        @{ n = 'from hub, rg x {../clients,.}'; c = 'rg x {../clients,.}'; want = 'deny' }
+        @{ n = 'from hub, rg x with a brace list of its own files'; c = 'rg x {.,./CLAUDE.md}'; want = 'allow' }
+        @{ n = 'a python heredoc after echo of a quoted main()'; c = 'echo "see main()"<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a python heredoc after a comment holding f()'; c = '# call f()<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a python heredoc with output redirected to a log'; c = 'python3 - > run.log <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
     )
     foreach ($c in $textCases) { $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix) }
     $rs = ShellMany @($textCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '', $ws, ($_.t ?? 'Bash')) })
@@ -1142,6 +1258,7 @@ try {
         $got = if ($r.Out -match '"permissionDecision":"deny"') { 'deny' } elseif ($r.Out -match '"permissionDecision":"ask"') { 'ask' } elseif ($r.Out -eq '') { 'allow' } else { 'other' }
         Check "shell guard text: $($c.n) is $($c.want)" ($r.Code -eq 0 -and $got -eq $c.want) "$($c.c) -> $($r.Out) $($r.Err)"
     }
+    Remove-Item -LiteralPath "$ws\out.txt", "$ws\arc.7z"
     $r = Shell 'rm -rf build' $hubDir '' ''
     Check 'shell guard delete: without a workspace root, a delete asks' ($r.Out -match '"permissionDecision":"ask"') $r.Out
     $r = Shell 'rm -rf build' $hubDir "$tmp\no-such-home"
