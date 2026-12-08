@@ -1,4 +1,4 @@
-# dossier-shellguard.ps1 - PreToolUse hook for Bash and PowerShell: holds shell commands to the
+# dossier-shellguard.ps1 - PreToolUse and PreSkillShellCommand hook for Bash and PowerShell: holds shell commands to the
 # home's own Read/Edit deny rules. Sync-Dossier.ps1 wires it into every home's settings.json.
 #
 # Claude Code's sandbox would enforce those rules on shell commands at the OS level, but it doesn't
@@ -26,14 +26,17 @@ param([string] $WorkspaceRoot)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\Dossier.Common.ps1"
 
+# A PreSkillShellCommand hook can only block, so a question becomes a deny there.
+function Get-HookEvent { if ($in.hook_event_name -eq 'PreSkillShellCommand') { 'PreSkillShellCommand' } else { 'PreToolUse' } }
+
 function Out-Deny([string] $Reason) {
-    $o = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'deny'; permissionDecisionReason = $Reason } }
+    $o = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = Get-HookEvent; permissionDecision = 'deny'; permissionDecisionReason = $Reason } }
     [Console]::Out.Write(($o | ConvertTo-Json -Depth 5 -Compress))
     exit 0
 }
 
 function Out-Ask([string] $Reason) {
-    $o = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = 'PreToolUse'; permissionDecision = 'ask'; permissionDecisionReason = $Reason } }
+    $o = [ordered]@{ hookSpecificOutput = [ordered]@{ hookEventName = Get-HookEvent; permissionDecision = $(if ((Get-HookEvent) -eq 'PreToolUse') { 'ask' } else { 'deny' }); permissionDecisionReason = $Reason } }
     [Console]::Out.Write(($o | ConvertTo-Json -Depth 5 -Compress))
     exit 0
 }
@@ -608,6 +611,7 @@ try {
         $doubt = try { [bool]@(Get-DeleteVerdict (Hide-HeredocBody $command) $cwd '' | Where-Object { $_ }).Count } catch { $true }
         if ($doubt) { Out-Ask "dossier-shellguard could not check this command ($err), and it may delete files, so it needs the user's OK." }
     }
+    if ((Get-HookEvent) -ne 'PreToolUse') { Out-Deny "dossier-shellguard could not check this command ($err), so it was not run." }
     $o = @{ systemMessage = "[dossier-shellguard] could not check this command ($err); it ran unchecked." }
     [Console]::Out.Write(($o | ConvertTo-Json -Compress))
 }

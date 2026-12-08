@@ -25,6 +25,9 @@
 #     file by file, SKILL.md marked as dossier's) and two hooks running dossier-opsend.ps1: SessionEnd
 #     (stops the services the skill started) and SessionStart (reports ones a crashed session left).
 #     A home that loses the role loses the hooks and the skill.
+#   - the firm home gets the dossier-sync skill (/dossier-sync), written from
+#     skills\dossier-sync with this script's own path filled in. It runs this script with -Scope firm
+#     -Apply. Its shell guard also runs on PreSkillShellCommand, so the skill's command is checked too.
 #   - every home has an agents folder, created first (empty when the registry has no agents).
 #   - client and product homes link the registry's sharedSkills from ~/.claude\skills, and
 #     nothing else. An enterprise home gets copies instead, from ~/.claude\skills (from accepted\ when
@@ -249,6 +252,21 @@ function Sync-OpsSkill($Entry) {
     }
 }
 
+$script:SyncSkillName = 'dossier-sync'
+function Sync-SyncSkill($Entry) {
+    $dst = Join-Path $Entry.Home "skills\$($script:SyncSkillName)\SKILL.md"
+    if ($Entry.Kind -ne 'firm') {
+        if ((Test-DsrScoped $dst) -and (Read-DsrScoped $dst).Contains($script:DsrManagedMarker)) {
+            Step "remove $(Split-Path $dst -Parent) (not the firm home)" { Remove-DsrScoped (Split-Path $dst -Parent) -Recurse } (Split-Path $dst -Parent)
+        }
+        return
+    }
+    $src = Join-Path (Split-Path $PSScriptRoot -Parent) "skills\$($script:SyncSkillName)\SKILL.md"
+    $syncScript = (Join-Path $PSScriptRoot 'Sync-Dossier.ps1').Replace('\', '/')
+    $want = (Read-DsrScoped $src).Replace('{{sync-command}}', "pwsh -NoProfile -File `"$syncScript`" -Scope firm -Apply")
+    if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $want) { Step "write $dst" { Write-DsrScoped $dst $want -NoBackup } $dst -Content $want }
+}
+
 function Set-OpsHook($Groups, [bool] $Want, [string] $Command, [string] $Matcher, [int] $Timeout = 0) {
     $out = @(); $has = $false
     foreach ($g in @($Groups)) {
@@ -348,6 +366,12 @@ function Sync-Settings($Entry) {
     foreach ($g in $groups) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-shellguard.ps1*') { $has = $true; $h.command = $cmd; $g.matcher = 'Bash|PowerShell' } } }
     if (-not $has) { $groups += [ordered]@{ matcher = 'Bash|PowerShell'; hooks = @([ordered]@{ type = 'command'; command = $cmd }) } }
     $s.hooks.PreToolUse = $groups
+
+    $groups = @(); if ($s.hooks.Contains('PreSkillShellCommand')) { $groups = @($s.hooks.PreSkillShellCommand | Where-Object { $null -ne $_ }) }
+    $has = $false
+    foreach ($g in $groups) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-shellguard.ps1*') { $has = $true; $h.command = $cmd; $h.onFailure = 'block'; $g.matcher = 'Bash|PowerShell' } } }
+    if (-not $has) { $groups += [ordered]@{ matcher = 'Bash|PowerShell'; hooks = @([ordered]@{ type = 'command'; command = $cmd; onFailure = 'block' }) } }
+    $s.hooks.PreSkillShellCommand = $groups
 
     # A statusLine whose command isn't dossier-statusline.ps1 is the user's and stays.
     $cmd = 'pwsh -NoProfile -File "' + (Join-Path $PSScriptRoot 'dossier-statusline.ps1').Replace('\', '/') + '"'
@@ -493,6 +517,7 @@ function Invoke-Plan {
         Sync-HomeClaudeMd $e
         Sync-SharedSkills $e
         Sync-OpsSkill $e
+        Sync-SyncSkill $e
         if ($e.Kind -ne 'firm') {
             $md = Join-Path $e.Roots[0] 'CLAUDE.md'
             if (-not (Test-DsrScoped $md)) { $t = Expand-Template "$($e.Kind).CLAUDE.md" $e; Step "create $md from template" { Write-DsrScoped $md $t } $md -Content $t }

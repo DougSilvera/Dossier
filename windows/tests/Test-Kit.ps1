@@ -3574,6 +3574,96 @@ try {
     Drop-Leftovers 'f6e', 'f6w', 'f6n'
     Write-Registry @($acme, $widget)
     }
+
+    if (Section 'F8: the dossier-sync skill and the shell guard on PreSkillShellCommand') {
+    $f8e = [ordered]@{ key = 'f8e'; name = 'F8E'; root = '~/workspace/clients/f8e'; seat = 'enterprise'; expectEmail = 'me@f8e.test' }
+    $f8w = Client @{ key = 'f8w'; root = '~/workspace/clients/f8w'; expectEmail = 'me@firm.test' }
+    $f8wHome = "$tmp\.claude-homes\f8w"; $f8eHome = "$tmp\.claude-homes\f8e"
+    Write-Registry @($f8e, $f8w)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'sync skill: sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    Check 'sync skill: installed in the firm home' (Test-Path "$tmp\.claude\skills\dossier-sync\SKILL.md")
+    Check 'sync skill: never in a client home, enterprise or not' (-not (Test-Path "$f8wHome\skills\dossier-sync") -and -not (Test-Path "$f8eHome\skills\dossier-sync"))
+    $skill = Get-Content -Raw "$tmp\.claude\skills\dossier-sync\SKILL.md"
+    $bang = [regex]::Match($skill, '(?s)```!\r?\n(.+?)\r?\n```').Groups[1].Value
+    $allowed = [regex]::Match($skill, '(?m)^allowed-tools: Bash\((.+)\)\s*$').Groups[1].Value
+    $syncPath = (Join-Path $win 'Sync-Dossier.ps1').Replace('\', '/')
+    Check 'sync skill: the ! block is one command running this checkout''s Sync with -Scope firm -Apply' ($bang -ceq "pwsh -NoProfile -File `"$syncPath`" -Scope firm -Apply") $bang
+    Check 'sync skill: allowed-tools is exactly the ! command' ($allowed -ceq $bang -and ([regex]::Matches($skill, '(?m)^allowed-tools:')).Count -eq 1) "$allowed | $bang"
+    Check 'sync skill: model invocation is disabled' ($skill -match '(?m)^disable-model-invocation: true\s*$')
+    Check 'sync skill: no argument placeholders or unfilled tokens' ($skill -notmatch '\$(ARGUMENTS|\d|\{)|\{\{|@@' -and $skill.Contains('<!-- managed by dossier -->')) $skill
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'sync skill: a second sync is in sync' ($r.Out -match 'In sync\.') $r.Out
+    [IO.File]::WriteAllText("$tmp\.claude\skills\dossier-sync\SKILL.md", 'stale')
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    Check 'sync skill: sync rewrites a changed copy' ((Get-Content -Raw "$tmp\.claude\skills\dossier-sync\SKILL.md") -ceq $skill)
+    New-Item -ItemType Directory -Force "$f8wHome\skills\dossier-sync", "$f8eHome\skills\dossier-sync" | Out-Null
+    [IO.File]::WriteAllText("$f8wHome\skills\dossier-sync\SKILL.md", $skill)
+    [IO.File]::WriteAllText("$f8eHome\skills\dossier-sync\SKILL.md", 'mine')
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    Check 'sync skill: a stale managed copy is removed from a client home; one Sync did not write is left' (-not (Test-Path "$f8wHome\skills\dossier-sync") -and (Test-Path "$f8eHome\skills\dossier-sync\SKILL.md"))
+    Remove-Item -Recurse -Force "$f8eHome\skills\dossier-sync"
+    $spaced = "$ws\hub\my dossier\windows\Sync-Dossier.ps1".Replace('\', '/')
+    $hubCmd = "pwsh -NoProfile -File `"$spaced`" -Scope firm -Apply"
+
+    $env:CLAUDECODE = '1'
+    try {
+        $r = Run 'Sync-Dossier.ps1' @('-Scope', 'firm', '-Apply')
+        Check 'sync skill: the skill''s command exits 0 inside a session (enterprise entries are out of scope, not skipped)' ($r.Code -eq 0 -and $r.Out -match 'In sync\.' -and $r.Out -notmatch 'skipped') "$($r.Out) $($r.Err)"
+    } finally { Remove-Item Env:\CLAUDECODE -ErrorAction SilentlyContinue }
+
+    foreach ($k in 'f8w', 'f8e') {
+        $pssc = @((Read-Json "$tmp\.claude-homes\$k\settings.json").hooks.PreSkillShellCommand)
+        Check "PSSC guard: $k has the shell guard on PreSkillShellCommand for Bash and PowerShell, onFailure block" ($pssc.Count -eq 1 -and $pssc[0].matcher -ceq 'Bash|PowerShell' -and $pssc[0].hooks[0].command -match 'dossier-shellguard\.ps1" -WorkspaceRoot' -and $pssc[0].hooks[0].onFailure -ceq 'block')
+    }
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'PSSC guard: a second sync is in sync' ($r.Out -match 'In sync\.') $r.Out
+
+    $psscIn = { param($cmd, $tool) @{ session_id = 's'; cwd = $ws; permission_mode = 'auto'; hook_event_name = 'PreSkillShellCommand'; tool_name = $tool; tool_input = @{ command = $cmd }; command_name = 'x'; invoked_by = 'user' } | ConvertTo-Json -Depth 4 }
+    $f8File = "$ws\clients\f8e\a"
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $psscIn "cat $f8File" 'Bash') @{ CLAUDE_CONFIG_DIR = $f8wHome })
+    Check 'PSSC guard: a PreSkillShellCommand input naming a denied folder is denied, under its own event name' ($r.Code -eq 0 -and $r.Out -match '"hookEventName":"PreSkillShellCommand"' -and $r.Out -match '"permissionDecision":"deny"') "$($r.Out) $($r.Err)"
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $psscIn "Get-Content $f8File" 'PowerShell') @{ CLAUDE_CONFIG_DIR = $f8wHome })
+    Check 'PSSC guard: the same for a PowerShell-tool command' ($r.Out -match '"hookEventName":"PreSkillShellCommand"' -and $r.Out -match '"permissionDecision":"deny"') $r.Out
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $psscIn "pwsh -NoProfile -File $syncPath -Scope firm -Apply" 'Bash') @{ CLAUDE_CONFIG_DIR = $f8wHome })
+    Check 'PSSC guard: the skill''s own command passes' ($r.Code -eq 0 -and $r.Out -eq '') "$($r.Out) $($r.Err)"
+    $hubIn = & $psscIn $hubCmd 'Bash'
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp $hubIn @{ CLAUDE_CONFIG_DIR = $f8wHome })
+    Check 'sync skill: a client home blocks a command running a script inside the hub (why the skill is firm-home only)' ($r.Out -match '"permissionDecision":"deny"') $r.Out
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp $hubIn @{ CLAUDE_CONFIG_DIR = "$tmp\.claude" })
+    Check 'sync skill: the firm home passes the same command, quoted path with spaces' ($r.Code -eq 0 -and $r.Out -eq '') "$($r.Out) $($r.Err)"
+    $badHome = "$tmp\f8-bad-home"; New-Item -ItemType Directory -Force $badHome | Out-Null
+    [IO.File]::WriteAllText("$badHome\settings.json", '{ not json')
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $psscIn 'echo hi' 'Bash') @{ CLAUDE_CONFIG_DIR = $badHome })
+    Check 'PSSC guard: an error inside the guard blocks the command' ($r.Code -eq 0 -and $r.Out -match '"hookEventName":"PreSkillShellCommand"' -and $r.Out -match '"permissionDecision":"deny"' -and $r.Out -match 'could not check') "$($r.Out) $($r.Err)"
+    $r = Shell 'echo hi' $ws $badHome $ws 'Bash'
+    Check 'PSSC guard: the same error on PreToolUse still runs the command, with a warning' ($r.Code -eq 0 -and $r.Out -match 'ran unchecked' -and $r.Out -notmatch 'permissionDecision') "$($r.Out) $($r.Err)"
+    $askCmd = "Remove-Item $tmp\outside-the-workspace\x"
+    $r = Shell $askCmd $ws $f8wHome
+    $asked = $r.Out -match '"hookEventName":"PreToolUse"' -and $r.Out -match '"permissionDecision":"ask"'
+    $r = Wait-Run (Start-Run 'dossier-shellguard.ps1' @('-WorkspaceRoot', $ws) $tmp (& $psscIn $askCmd 'PowerShell') @{ CLAUDE_CONFIG_DIR = $f8wHome })
+    Check 'PSSC guard: a question the guard would ask on PreToolUse becomes a deny there (the hook can only block); PreToolUse is unchanged' ($asked -and $r.Out -match '"hookEventName":"PreSkillShellCommand"' -and $r.Out -match '"permissionDecision":"deny"') "$asked $($r.Out)"
+
+    Set-Login (Get-DsrStateFile $f8wHome) 'me@firm.test'
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'f8w')
+    Check 'PSSC guard: doctor is quiet about it when wired' ($r.Code -eq 0 -and $r.Out -notmatch 'PreSkillShellCommand') "$($r.Out) $($r.Err)"
+    $sj = Read-Json "$f8wHome\settings.json"; $sj.hooks.Remove('PreSkillShellCommand')
+    [IO.File]::WriteAllText("$f8wHome\settings.json", ($sj | ConvertTo-Json -Depth 32))
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'f8w')
+    Check 'PSSC guard: doctor fails a home with no shell guard on PreSkillShellCommand' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f8w\] shell guard hook not wired on PreSkillShellCommand') $r.Out
+    $sj = Read-Json "$f8wHome\settings.json"
+    $sj.hooks.PreSkillShellCommand = @(@{ matcher = 'Read'; hooks = @(@{ type = 'command'; command = (Get-DsrShellGuardCommand) }) })
+    [IO.File]::WriteAllText("$f8wHome\settings.json", ($sj | ConvertTo-Json -Depth 32))
+    $r = Run 'Test-Dossier.ps1' @('-Scope', 'f8w')
+    Check 'PSSC guard: doctor fails one under a matcher that skips Bash or PowerShell' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f8w\] shell guard hook on PreSkillShellCommand .* matcher that skips') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $pssc = @((Read-Json "$f8wHome\settings.json").hooks.PreSkillShellCommand)
+    $d = Run 'Test-Dossier.ps1' @('-Scope', 'f8w')
+    Check 'PSSC guard: sync repairs it' ($r.Code -eq 0 -and $pssc.Count -eq 1 -and $pssc[0].matcher -ceq 'Bash|PowerShell' -and $d.Code -eq 0) "$($r.Out) $($d.Out)"
+
+    Drop-Leftovers 'f8e', 'f8w'
+    Write-Registry @($acme, $widget)
+    }
 } finally {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }

@@ -31,7 +31,7 @@ At session start, `dossier-guard` stays silent when the home matches the folder.
    pwsh -NoProfile -File windows\Sync-Dossier.ps1
    pwsh -NoProfile -File windows\Sync-Dossier.ps1 -Apply
    ```
-   Run Sync from your own terminal. Inside a Claude session it writes nothing into an enterprise client's home or root: it lists those steps as skipped and exits 2.
+   Run Sync from your own terminal. Inside a Claude session it writes nothing into an enterprise client's home or root: it lists those steps as skipped and exits 2. The firm home also gets `/dossier-sync`, which runs `Sync-Dossier -Apply -Scope firm` from a session so you don't retype it; an enterprise-seat home (such as a client's own Claude org) is never synced from a session and still needs this command from your own terminal.
 4. Load `cc`: add `. <repo>\windows\Dossier.ps1` to `$PROFILE`, and `source <repo>/dossier.bash` to `~/.bashrc` for Git Bash.
 5. Log in to each client home: `cc -a <key>`, then `/login` as the account the registry expects.
 6. Check: `pwsh -NoProfile -File windows\Test-Dossier.ps1` should print `No FAIL.`
@@ -66,6 +66,7 @@ Fill in each client's rules in `~/workspace/clients/<client>/CLAUDE.md`, which S
 | Close or pause an entry | Set `"status": "paused"` or `"closed"` (default `active`; anything else is a registry error). Its deny rules stay. |
 | See usage limits | Nothing to do: `Sync-Dossier -Apply` gives every home a status line showing 5h, 7d and context %, writes the same figures to `<home>\dossier-gui\limits.json`, and sets subagents' prompt cache to one hour. A home with its own `statusLine` keeps it. The doctor WARNs when a home has no status line or no `subagentPromptCacheTtl`, or Dossier's is out of date. See DESIGN.md, "Usage limits". |
 | Give an engagement services to run | Put a `services.json` at its root (`{ "services": [ { "name", "start", "cwd", "port", "health", "log", "dependsOn" } ] }`; paths relative to the root, inside it). Any home whose agents include `ops` gets the `dossier-ops` skill and a `SessionEnd` hook from `Sync-Dossier -Apply`; services the ops agent starts are stopped when the session ends, and a crashed session's leftovers are reported at the next start. The doctor checks the file and the hook. See DESIGN.md, "Ops". |
+| Sync from inside a session | Type `/dossier-sync` in the firm home. It runs `Sync-Dossier -Scope firm -Apply` and shows the output; no preview step, and enterprise-seat homes are left for `Sync-Dossier -Apply` from your own terminal. Sync also wires the shell guard on `PreSkillShellCommand`, so a skill's injected commands are checked like any shell command. |
 | Add an MCP server for one client | Inside that client's session: `claude mcp add --scope user ...` |
 | Move existing repos into a client root | Close every session, IDE and terminal using them, then move with `[IO.Directory]::Move` from your own terminal. See DESIGN.md, "Lessons". |
 
