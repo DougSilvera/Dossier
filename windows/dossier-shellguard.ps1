@@ -52,13 +52,51 @@ function ConvertTo-PathText([string] $Text) {
     return [regex]::Replace($Text, '(?<![A-Za-z0-9:._~-])\\(?:mnt\\)?([A-Za-z])(?=\\|$|[\s"''`;|&)])', '$1:')
 }
 
+function Add-BraceWords([string] $Text) {
+    # Bash expands {a,b} lists and {a..c} or {1..3} ranges before the command runs, so the words
+    # they make are checked too. Not in PowerShell, where braces are no expansion. A quoted brace
+    # is no expansion; a quoted part beside a list is kept. Lists past the cap are left alone.
+    if ($in.tool_name -eq 'PowerShell') { return $Text }
+    $part = '"[^"]*"|''[^'']*'''
+    $done = [regex]::Replace($Text, "(?<![^\s;|&()<>])(?:[^\s`"'``;|&()<>{]|$part)*\{(?:[^\s`"'``;|&()<>]|$part)*", {
+        param($m)
+        $quoted = $m.Value.IndexOfAny([char[]]'"''') -ge 0
+        $list = @(if ($quoted) { [regex]::Replace($m.Value, $part, { param($q) $q.Value.Replace('{', [string][char]1).Replace(',', [string][char]2).Replace('}', [string][char]3) }) } else { $m.Value })
+        while ($true) {
+            $next = [Collections.Generic.List[string]]::new(); $changed = $false
+            foreach ($x in $list) {
+                $b = [regex]::Match($x, '\{(?:([^{}]*,[^{}]*)|(-?\d+)\.\.(-?\d+)|([A-Za-z])\.\.([A-Za-z]))\}')
+                if (-not $b.Success) { $next.Add($x); continue }
+                $changed = $true
+                $alts = if ($b.Groups[1].Success) { $b.Groups[1].Value.Split(',') }
+                    elseif ($b.Groups[2].Success) {
+                        if ($b.Groups[2].Length -gt 9 -or $b.Groups[3].Length -gt 9 -or [Math]::Abs([int]$b.Groups[3].Value - [int]$b.Groups[2].Value) -ge 200) {
+                            $next.Add($x.Substring(0, $b.Index) + [char]1 + $b.Value.Substring(1, $b.Length - 2) + [char]3 + $x.Substring($b.Index + $b.Length)); continue
+                        }
+                        [int]$b.Groups[2].Value..[int]$b.Groups[3].Value
+                    }
+                    else { $from = [int][char]$b.Groups[4].Value; $to = [int][char]$b.Groups[5].Value; $from..$to | ForEach-Object { [string][char]$_ } }
+                foreach ($alt in $alts) { $next.Add($x.Substring(0, $b.Index) + $alt + $x.Substring($b.Index + $b.Length)) }
+                if ($next.Count -gt 200) { return $m.Value }
+            }
+            if (-not $changed) { break }
+            $list = $next
+        }
+        $out = $list -join ' '
+        if ($quoted -or $out.Contains([char]1)) { $out = $out.Replace([string][char]1, '{').Replace([string][char]2, ',').Replace([string][char]3, '}') }
+        return $out
+    })
+    if ($done -ceq $Text) { return $Text }
+    return $Text + "`n" + $done
+}
+
 $deleteVerb = '(?i)^(.*[\\/])?(rm|rmdir|del|erase|rd|ri|Remove-Item|unlink|shred)(\.exe)?$|(\.|::)Delete$'
 $cdVerb = '(?i)^(cd|chdir|Set-Location|sl|pushd|Push-Location|popd|Pop-Location|cd\.\.|cd\\)$'
 $printer = '(?i)^(echo|printf|Write-Host|Write-Output|grep|rg|Select-String)(\.exe)?$'
 $shellWord = '(?i)^(.*[\\/])?(sh|bash|zsh|dash|pwsh|powershell|cmd|wsl|iex|Invoke-Expression)(\.exe)?$'
 $wrapper = '(?i)^(.*[\\/])?(sudo|command|exec|nohup|time|env|xargs)(\.exe)?$'
 $interpreter = '(?i)^(.*[\\/])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?$'
-$shellOut = '(?i)os\.(system|popen|exec|spawn)|subprocess|popen|pty\.spawn|child_process|execSync|spawnSync|shell_exec|passthru|proc_open|Open3|\b(?:system|spawn|exec)\s*(?:["''($]|qw\b)|\bqx\b|%x[^\w\s]|`'
+$shellOut = '(?i)os\.(system|popen|exec|spawn)|subprocess|popen|pty\.spawn|child_process|execSync|spawnSync|shell_exec|passthru|proc_open|Open3|\b(?:system|spawn|exec)\s*(?:["''($]|\{\s*["''$@]|qw\b|q[qw]?[^\w\s]|\w+\s*=>)|\bqx\b|%x[^\w\s]|`'
 $searcher = '(?i)^(.*[\\/])?(grep|egrep|fgrep|rg|sed|Select-String|sls)(\.exe)?$'
 $sedCmd = '(?:(?:\d+|\$|/(?:[^/\\]|\\.)*/)(?:\s*,\s*(?:\d+|\$|/(?:[^/\\]|\\.)*/))?\s*!?\s*)?(?:[pdPDnNgGhHxlq=]|s(?<d>[^\s\w\\])(?:(?!\k<d>)[^\\]|\\.)*\k<d>(?:(?!\k<d>)[^\\]|\\.)*\k<d>[gpiImM0-9]*)'
 # A sed script the guard may hide: only addresses, s/// without the e or w flag, and commands
@@ -82,7 +120,7 @@ function Hide-HeredocBody([string] $Command) {
     if ($in.tool_name -ne 'Bash') { return $Command }
     $quoted = '\\[\s\S]|\$''(?:[^''\\]|\\[\s\S])*''|"(?:[^"\\]|\\[\s\S])*"|''[^'']*'''
     $scan = [regex]"$quoted|(?<![^\s;&|(])#[^\n]*|(?<!<)<<(?!<)(?<dash>-?)[ \t]*(?:(?:'(?<q>[^']+)'|`"(?<q>[^`"\\$``]+)`"|\\(?<q>[\w.-]+)|(?<u>[\w.-]+))(?=[\s;&|<>()]|$))?|[;&|()]|\n"
-    $unsure = '\$[({\[]|[<>@!+*?]\(|\(\(|`|(^|[\s;&|(])(\{|do|then|else|elif|case|alias|function)(?=\s|$)|>\s*(?:\S*[/\\])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)|(^|[\s;&|(])(cp|mv|ln|install)\s[^;&|\n]*[\s/\\](python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)'
+    $unsure = '\$[({\[]|[<>@!+*?]\(|\(\(|`|(^|[\s;&|(])(\{|do|then|else|elif|case|alias|function)(?=\s|$)|>\s*(?:\S*[/\\])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)|(^|[\s;&|(])(cp|mv|ln|install)\s[^;&|\n]*[\s/\\](python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)|(^|[\s;&|(])tee[ \t]+(?:[^;&|\n]*[ \t/\\])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)|(^|[\s;&|(])dd\s[^;&|\n]*\bof=(?:\S*[/\\])?(python[0-9.]*|py|node|perl|ruby|php|Rscript|lua)(\.exe)?(?=[\s"'';&|]|$)'
     # A function definition f() { } is told apart from quoted text and comments, unless a quote is its name.
     $isUnsure = { param($s)
         $s -match $unsure -or ($s -replace '["''\\]', '') -match $unsure -or
@@ -429,7 +467,8 @@ try {
     foreach ($d in $denied) {
         if ($text -match ('(?i)' + [regex]::Escape($d) + '(?=$|[\\\s"''`;|&)>,*?\]])')) { Out-Deny ("dossier-shellguard: the command names $d. " + ($why -f $d)) }
     }
-    $text = ConvertTo-PathText (Expand-HomeVars (Hide-Pattern $command))
+    $pre = Add-BraceWords (Expand-HomeVars (Hide-Pattern $command))
+    $text = ConvertTo-PathText $pre
 
     if (Test-Path -LiteralPath $cwd) { Set-Location -LiteralPath $cwd; [Environment]::CurrentDirectory = (Get-Location).ProviderPath }
 
@@ -447,7 +486,7 @@ try {
     }
 
     # Quotes are dropped in a second pass, so "clients"/* is read as the one word the shell makes of it.
-    $joined = $text -replace '["'']', ''
+    $joined = ConvertTo-PathText ($pre -replace '["'']', '')
     foreach ($m in @([regex]::Matches($text, '[^\s"''`;|&()<>,=]+')) + $(if ($joined -cne $text) { [regex]::Matches($joined, '[^\s"''`;|&()<>,=]+') })) {
         $t = $m.Value
         if ($t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:') { continue }
@@ -471,7 +510,9 @@ try {
     # Only what the shell runs can be recursive: not an interpreter's heredoc script. Matched before
     # ConvertTo-PathText, which turns dir's /s into a drive.
     $runText = Expand-HomeVars (Hide-Pattern (Hide-HeredocBody $command))
-    $shellText = ConvertTo-PathText $runText
+    $shellPre = Add-BraceWords $runText
+    $shellText = ConvertTo-PathText $shellPre
+    $shellJoined = ConvertTo-PathText ($shellPre -replace '["'']', '')
     # The rest of one command: quoted words whole, escapes and line continuations, no newline or
     # separator. A quote with no partner is plain text. Bash strips quotes, so "-r" is still a flag.
     # A newline inside brackets, braces or a here-string or after a trailing comma, or an unknown
@@ -492,14 +533,15 @@ try {
     $flag = '(?:<open>-(?:r|<dp>)|<sp>)'
     $dir = 'dir\b<tail>(<flag>|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
     $verbs = '((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=<e>)|Copy-Item\b<tail>(?:<open>-r|<sp>)|cp\s+<cl>|grep\s<tail>(?:<open><cl>|<open>-[a-zA-Z]*d\s*["'']?rec)|ls\s<tail>(?:<open><cl>|<open>-<dp>|<sp>)|Get-ChildItem\b<tail><flag>|gci\b<tail><flag>|<dir>|Select-String\b<tail><open>-r)'
-    # A quoted command after a shell's -c (sh -c "rg x") is a command too.
-    $recursive = '(?i)(^|[\s;|&(])<v1>|["''](?<=(?:/[ck]|-[a-zA-Z]*[ck]|-Command|\b(?:system|spawn|exec|popen)\s*\(?)\s*.)<v2>'.Replace('<v1>', $verbs.Replace('<e>', '\s|$')).Replace('<v2>', $verbs.Replace('<e>', '[\s"'']|$')).Replace('<dir>', $dir).Replace('<flag>', $flag).Replace('<dp>', $dp).Replace('<sp>', $sp).Replace('<cl>', $cl).Replace('<tail>', $tail).Replace('<open>', $open)
+    # A quoted command after a shell's -c (sh -c "rg x") is a command too, and so is perl's
+    # system qq{rg x}, exec { "rg" } ... and system rg => "x".
+    $recursive = '(?i)(^|[\s;|&(])<v1>|["''](?<=(?:/[ck]|-[a-zA-Z]*[ck]|-Command|\b(?:system|spawn|exec|popen)[\s({]*)\s*.)<v2>|(?<=\b(?:system|spawn|exec|popen)[\s(]*q[qw]?)[^\w\s]<v2>|(?<=\b(?:system|spawn|exec)\s+)<v3>'.Replace('<v1>', $verbs.Replace('<e>', '\s|$')).Replace('<v2>', $verbs.Replace('<e>', '[\s"''}\])>]|$')).Replace('<v3>', $verbs.Replace('<e>', '\s|$|=>')).Replace('<dir>', $dir).Replace('<flag>', $flag).Replace('<dp>', $dp).Replace('<sp>', $sp).Replace('<cl>', $cl).Replace('<tail>', $tail).Replace('<open>', $open)
     # Where the broad form applies, a ; | or & inside quotes doesn't end the command either.
     $scan = if ($broad) { [regex]::Replace($runText, $(if ($ps) { '"(?:[^"`]|`[\s\S])*"' } else { '"(?:[^"\\]|\\[\s\S])*"' }) + '|''[^'']*''', { param($q) $q.Value -replace '[;|&]', ' ' }) } else { $runText }
     # Text past the cap is too long to match in the hook's time, so it counts as recursive.
     $long = $runText.Length -gt 5000
     if ($long -or $scan -match $recursive) {
-        $holders = @(foreach ($t in ($shellText -split '[\s"''`;|&()<>,={}]+')) {
+        $holders = @(foreach ($t in (($shellText -split '[\s"''`;|&()<>,={}]+') + $(if ($shellJoined -cne $shellText) { $shellJoined -split '[\s"''`;|&()<>,={}]+' }))) {
             if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
             try { $p = Resolve-DsrPath $t } catch { continue }
             if ($p -and (Test-Path -LiteralPath $p)) { $p }

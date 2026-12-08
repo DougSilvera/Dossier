@@ -1250,6 +1250,57 @@ try {
         @{ n = 'a python heredoc after echo of a quoted main()'; c = 'echo "see main()"<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
         @{ n = 'a python heredoc after a comment holding f()'; c = '# call f()<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
         @{ n = 'a python heredoc with output redirected to a log'; c = 'python3 - > run.log <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
+        # a brace list that builds a folder name or names a folder below a denied root, from a folder that holds none
+        @{ n = 'from hub, rg x {.,../cli}ents'; c = 'rg x {.,../cli}ents'; want = 'deny' }
+        @{ n = 'from hub, rg x ../cl{i,}ents'; c = 'rg x ../cl{i,}ents'; want = 'deny' }
+        @{ n = 'from hub, rg x ../clients/ac{me,}'; c = 'rg x ../clients/ac{me,}'; want = 'deny' }
+        @{ n = 'from hub, grep -r x {.,../clients/acme}'; c = 'grep -r x {.,../clients/acme}'; want = 'deny' }
+        @{ n = 'from hub, rg x {../clients/acme,.}'; c = 'rg x {../clients/acme,.}'; want = 'deny' }
+        @{ n = 'from hub, cat of a file below a built folder name'; c = 'cat ../cl{i,}ents/acme/a/b'; want = 'deny' }
+        @{ n = 'from hub, cat of a file in a list of folders'; c = 'cat ../clients/{acme,widgetco}/CLAUDE.md'; want = 'deny' }
+        @{ n = 'from hub, cat of a file with a one-letter last word'; c = 'cat ../clients/ac{me,x}/a'; want = 'deny' }
+        @{ n = 'from hub, a brace list that reaches no denied folder'; c = 'ls ../{a,b}'; want = 'allow' }
+        @{ n = 'from hub, echo of a brace list'; c = 'echo {a,b}'; want = 'allow' }
+        @{ n = 'from hub, a quoted brace list is no expansion'; c = 'cat "../cl{i,}ents/acme/a"'; want = 'allow' }
+        @{ n = 'from hub, PowerShell braces are no expansion'; c = 'cat ../clients/ac{me,x}/a'; t = 'PowerShell'; want = 'allow' }
+        # perl's fat comma after system, and a shell copied over an interpreter by tee or dd
+        @{ n = 'a perl heredoc with system rg =>'; c = 'perl - <<''EOF''<NL>system rg => "x", "hub";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with exec rg =>'; c = 'perl - <<''EOF''<NL>exec rg => "x";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with a hash and system => in text'; c = 'perl - <<''EOF''<NL>my %h = (a => 1); print "system => ok\n";<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a python heredoc after tee writes a shell over python3'; c = 'tee python3 < /bin/bash<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after a pipe into tee python3'; c = 'cat /bin/bash | tee -a python3<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after dd of=python3'; c = 'dd if=/bin/bash of=./python3 bs=1M<NL>./python3 - <<''EOF''<NL>rg secret<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a python heredoc after tee to a log'; c = 'echo hi | tee out.log<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a python heredoc after dd to an image'; c = 'dd if=a of=b.img<NL>python3 - <<''EOF''<NL>tree = 1<NL>EOF'; d = $ws; want = 'allow' }
+        # a quoted part beside a brace list, and {x..y} ranges
+        @{ n = 'from hub, a brace list beside a quoted part of the folder name'; c = 'cat ../cl{i,}"ents"/acme/ab'; want = 'deny' }
+        @{ n = 'from hub, a quoted part before a brace list'; c = 'cat "../cl"{i,}ents/acme/ab'; want = 'deny' }
+        @{ n = 'from hub, a quoted part in the middle of a path with a list'; c = 'cat ../clients/"ac"{me,x}/ab'; want = 'deny' }
+        @{ n = 'from hub, rg x ../cl{i,}"ents"'; c = 'rg x ../cl{i,}"ents"'; want = 'deny' }
+        @{ n = 'from hub, rg x {.,"../cli"}ents'; c = 'rg x {.,"../cli"}ents'; want = 'deny' }
+        @{ n = 'from hub, a list beside a quoted part that reaches no denied folder'; c = 'cat ../{a,b}"x"'; want = 'allow' }
+        @{ n = 'from hub, a quoted list with a quoted part beside it'; c = 'cat "../clients/{acme,x}"/a'; want = 'allow' }
+        @{ n = 'from hub, a letter range builds a folder name'; c = 'cat ../client{r..s}/acme/a'; want = 'deny' }
+        @{ n = 'from hub, a letter range names a file below a denied root'; c = 'cat ../clients/acm{d..e}/a'; want = 'deny' }
+        @{ n = 'from hub, a descending letter range'; c = 'cat ../client{s..r}/acme/a'; want = 'deny' }
+        @{ n = 'from hub, rg x ../client{r..s}'; c = 'rg x ../client{r..s}'; want = 'deny' }
+        @{ n = 'from hub, a range past the cap beside a list'; c = 'cat ../cl{i,}ents/acme/a{1..300}'; want = 'deny' }
+        @{ n = 'from hub, an integer range that reaches no denied folder'; c = 'echo {1..3}'; want = 'allow' }
+        @{ n = 'from hub, a letter range that reaches no denied folder'; c = 'ls ../{a..c}'; want = 'allow' }
+        @{ n = 'from hub, a range of a letter and a digit is no range'; c = 'cat ../clients/acm{a..3}/a'; want = 'allow' }
+        @{ n = 'from hub, a PowerShell letter range is no expansion'; c = 'cat ../client{r..s}/acme/a'; t = 'PowerShell'; want = 'allow' }
+        # a quoted folder name before a one-letter one is no drive
+        @{ n = 'from hub, cat ../clients/"acme"/a/b'; c = 'cat ../clients/"acme"/a/b'; want = 'deny' }
+        @{ n = 'from hub, cat ../clients/''acme''/a/b'; c = 'cat ../clients/''acme''/a/b'; want = 'deny' }
+        @{ n = 'from hub, a quoted folder that is not denied before a one-letter one'; c = 'cat ../clients/"widgetco"/a/b'; want = 'allow' }
+        # perl's system qq{ }, exec { "rg" } and system rg=>
+        @{ n = 'a perl heredoc with system rg=>"x"'; c = 'perl - <<''EOF''<NL>system rg=>"x";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with system qq{rg x}'; c = 'perl - <<''EOF''<NL>system qq{rg x};<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with system q(rg x)'; c = 'perl - <<''EOF''<NL>system q(rg x);<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with exec { "rg" } LIST'; c = 'perl - <<''EOF''<NL>exec { "rg" } "rg", "x";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with system qq{ls x}'; c = 'perl - <<''EOF''<NL>system qq{ls x};<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a perl heredoc with exec { "ls" } LIST'; c = 'perl - <<''EOF''<NL>exec { "ls" } "ls", "x";<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a perl heredoc with rg=> in a hash and exec { here } in text'; c = 'perl - <<''EOF''<NL>my %h = (rg=>1); print "exec { here }"; my $x = q(rg x);<NL>EOF'; d = $ws; want = 'allow' }
     )
     foreach ($c in $textCases) { $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix) }
     $rs = ShellMany @($textCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '', $ws, ($_.t ?? 'Bash')) })
