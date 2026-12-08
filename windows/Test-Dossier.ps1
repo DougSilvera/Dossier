@@ -332,7 +332,7 @@ if ($wide) {
 
 if ($wide) {
     $cl = Get-DsrClaudeExe '2.1.314'
-    if ($cl.BelowMin) { Report 'WARN' "Claude Code $($cl.Version) is older than 2.1.314, which doesn't run the shell guard on Monitor commands (update claude)" }
+    if ($cl.BelowMin) { Report 'WARN' "Claude Code $($cl.Text) is older than 2.1.314, which doesn't run the shell guard on Monitor commands (update claude)" }
     elseif (-not $cl.Version) { Report 'ok' "Claude Code version not read ($($cl.Problem)); can't tell whether the shell guard sees Monitor commands (needs 2.1.314)" }
 }
 

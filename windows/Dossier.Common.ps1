@@ -1010,20 +1010,32 @@ function Test-DsrLaunchable($Entry) {
     return $problems.ToArray()
 }
 
-# Resolves `claude` on PATH, through an npm .cmd shim, to the real claude.exe and reads its version.
+# What cc launches: $env:CLAUDE_BIN when set, else `claude` on PATH. $null when neither.
+function Get-DsrClaudeBin {
+    if ($env:CLAUDE_BIN) { return $env:CLAUDE_BIN }
+    return Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+}
+
+# Resolves the binary cc launches (Get-DsrClaudeBin), through an npm .cmd shim, to the real claude.exe and reads its version.
 # Never throws: Problem says why Path or Version is empty, and BelowMin is $true when Version is under $MinVersion.
+# A pre-release (2.1.314-beta.1) is below its own release; Text is the version as read, label included.
 function Get-DsrClaudeExe([string] $MinVersion = '') {
-    $r = [pscustomobject]@{ Shim = $null; Path = $null; Version = $null; BelowMin = $false; Problem = $null }
+    $r = [pscustomobject]@{ Shim = $null; Path = $null; Version = $null; Text = $null; BelowMin = $false; Problem = $null }
     try {
-        $cmd = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $cmd) { $r.Problem = 'claude not found on PATH'; return $r }
-        $r.Shim = $cmd.Source
-        $exe = if ($cmd.Source -match '\.exe$') { $cmd.Source } else { Join-Path (Split-Path $cmd.Source -Parent) 'node_modules\@anthropic-ai\claude-code\bin\claude.exe' }
-        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { $r.Problem = "no claude.exe behind $($cmd.Source)"; return $r }
+        $bin = Get-DsrClaudeBin
+        if (-not $bin) { $r.Problem = 'claude not found on PATH'; return $r }
+        if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+            $found = Get-Command $bin -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+            if ($found) { $bin = $found }
+        }
+        if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { $r.Problem = "CLAUDE_BIN names no file: $bin"; return $r }
+        $r.Shim = $bin
+        $exe = if ($bin -match '\.exe$') { $bin } else { Join-Path (Split-Path $bin -Parent) 'node_modules\@anthropic-ai\claude-code\bin\claude.exe' }
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { $r.Problem = "no claude.exe behind $bin"; return $r }
         $r.Path = $exe
         $pkg = Join-Path (Split-Path $exe -Parent) '..\package.json'
         $text = ''
-        if ($cmd.Source -notmatch '\.exe$' -and (Test-Path -LiteralPath $pkg -PathType Leaf)) { $text = [string](([IO.File]::ReadAllText($pkg) | ConvertFrom-Json).version) }
+        if ($bin -notmatch '\.exe$' -and (Test-Path -LiteralPath $pkg -PathType Leaf)) { $text = [string](([IO.File]::ReadAllText($pkg) | ConvertFrom-Json).version) }
         else {
             $psi = [Diagnostics.ProcessStartInfo]::new($exe); $psi.ArgumentList.Add('--version')
             $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
@@ -1031,10 +1043,11 @@ function Get-DsrClaudeExe([string] $MinVersion = '') {
             $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()
             if ($p.WaitForExit(10000)) { $text = $out.Result } else { $p.Kill(); $r.Problem = "$exe --version did not answer" }
         }
-        $m = [regex]::Match($text, '\d+\.\d+\.\d+')
+        $m = [regex]::Match($text, '\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?')
         if (-not $m.Success) { if (-not $r.Problem) { $r.Problem = "couldn't read a version for $exe" }; return $r }
-        $r.Version = [version]$m.Value
-        if ($MinVersion -and $r.Version -lt [version]$MinVersion) { $r.BelowMin = $true }
+        $r.Text = $m.Value
+        $r.Version = [version]($m.Value -replace '-.*$', '')
+        if ($MinVersion -and ($r.Version -lt [version]$MinVersion -or ($m.Groups[1].Success -and $r.Version -eq [version]$MinVersion))) { $r.BelowMin = $true }
     } catch { $r.Problem = $_.Exception.Message }
     return $r
 }

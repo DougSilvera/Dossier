@@ -1314,7 +1314,8 @@ try {
     Remove-Item "$ws\stray"
 
     # Claude Code version floor for Monitor coverage
-    $oldPathD = $env:PATH
+    $oldPathD = $env:PATH; $oldBinD = $env:CLAUDE_BIN
+    Remove-Item Env:\CLAUDE_BIN -ErrorAction SilentlyContinue
     $dcb = "$tmp\dclbin"; $dpkg = "$dcb\node_modules\@anthropic-ai\claude-code"
     New-Item -ItemType Directory -Path "$dpkg\bin" -Force | Out-Null
     [IO.File]::WriteAllText("$dcb\claude.cmd", "@exit /b 0`r`n"); [IO.File]::WriteAllText("$dpkg\bin\claude.exe", 'not an exe')
@@ -1326,13 +1327,32 @@ try {
         [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.314" }')
         $d = Run 'Test-Dossier.ps1'
         Check 'doctor: Claude Code 2.1.314 itself is fine' ($d.Code -eq 0 -and $d.Out -notmatch 'older than 2\.1\.314') $d.Out
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.314-beta.1" }')
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: a pre-release of 2.1.314 is below the floor' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+Claude Code 2\.1\.314-beta\.1 is older than 2\.1\.314') $d.Out
+        [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.315-beta.1" }')
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: a pre-release of a later version is fine' ($d.Code -eq 0 -and $d.Out -notmatch 'older than 2\.1\.314') $d.Out
+        $dcb2 = "$tmp\dclbin2"; $dpkg2 = "$dcb2\node_modules\@anthropic-ai\claude-code"
+        New-Item -ItemType Directory -Path "$dpkg2\bin" -Force | Out-Null
+        [IO.File]::WriteAllText("$dcb2\claude.cmd", "@exit /b 0`r`n"); [IO.File]::WriteAllText("$dpkg2\bin\claude.exe", 'not an exe')
+        [IO.File]::WriteAllText("$dpkg2\package.json", '{ "version": "2.1.200" }')
+        $env:CLAUDE_BIN = "$dcb2\claude.cmd"
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: checks the claude CLAUDE_BIN names, not the one on PATH' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+Claude Code 2\.1\.200 is older than 2\.1\.314') $d.Out
+        Remove-Item Env:\CLAUDE_BIN
+        [IO.File]::WriteAllText("$dcb2\claude-next.cmd", "@exit /b 0`r`n")
+        $env:PATH = "$dcb2;$env:PATH"; $env:CLAUDE_BIN = 'claude-next'
+        $d = Run 'Test-Dossier.ps1'
+        Check 'doctor: a CLAUDE_BIN that is a bare command name on PATH is checked, not skipped' ($d.Code -eq 0 -and $d.Out -match 'WARN\s+Claude Code 2\.1\.200 is older than 2\.1\.314' -and $d.Out -notmatch 'names no file') $d.Out
+        $env:PATH = "$dcb;$oldPathD"; Remove-Item Env:\CLAUDE_BIN
         [IO.File]::WriteAllText("$dpkg\package.json", '{ "name": "x" }')
         $d = Run 'Test-Dossier.ps1'
         Check 'doctor: a Claude Code version that can''t be read is ok, not a FAIL' ($d.Code -eq 0 -and $d.Out -match 'ok\s+Claude Code version not read' -and $d.Out -notmatch 'WARN\s+Claude Code') $d.Out
         [IO.File]::WriteAllText("$dpkg\package.json", '{ "version": "2.1.313" }')
         $d = Run 'Test-Dossier.ps1' @('-Scope', 'widgetco')
         Check 'doctor: a key scope does not check the Claude Code version' ($d.Out -notmatch 'Claude Code') $d.Out
-    } finally { $env:PATH = $oldPathD }
+    } finally { $env:PATH = $oldPathD; if ($oldBinD) { $env:CLAUDE_BIN = $oldBinD } else { Remove-Item Env:\CLAUDE_BIN -ErrorAction SilentlyContinue } }
 
     # homes folders (B20)
     New-Item -ItemType Directory -Path "$tmp\.claude-homes\gone" -Force | Out-Null
@@ -3179,6 +3199,24 @@ try {
         Check 'claude exe: a version below the minimum is reported, not thrown' ($c.BelowMin -and $c.Version -eq [version]'2.1.400' -and $c.Path -ieq "$pkgBin\claude.exe")
         $c = Get-DsrClaudeExe
         Check 'claude exe: no minimum is never below it' (-not $c.BelowMin -and $c.Version)
+        $pj = "$cb\node_modules\@anthropic-ai\claude-code\package.json"
+        [IO.File]::WriteAllText($pj, '{ "version": "2.1.331-beta.1" }')
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: a pre-release of the minimum is below it, and Text keeps the label' ($c.BelowMin -and $c.Version -eq [version]'2.1.331' -and $c.Text -ceq '2.1.331-beta.1') ($c | Out-String)
+        $c = Get-DsrClaudeExe '2.1.330'
+        Check 'claude exe: a pre-release of a later version is not below the minimum' (-not $c.BelowMin)
+        [IO.File]::WriteAllText($pj, '{ "version": "2.1.400" }')
+        $env:CLAUDE_BIN = "$tmp\nowhere\claude.cmd"
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: a CLAUDE_BIN that is no file is a problem, not the claude on PATH' (-not $c.Path -and -not $c.Version -and $c.Problem -match 'CLAUDE_BIN names no file') ($c | Out-String)
+        $other = "$tmp\clother"; New-Item -ItemType Directory -Path $other | Out-Null
+        [IO.File]::WriteAllText("$other\claude.cmd", "@exit /b 0`r`n")
+        $env:CLAUDE_BIN = "$other\claude.cmd"
+        Check 'claude exe: CLAUDE_BIN is what Get-DsrClaudeBin returns, ahead of PATH' ((Get-DsrClaudeBin) -ceq "$other\claude.cmd")
+        $c = Get-DsrClaudeExe '2.1.331'
+        Check 'claude exe: the binary CLAUDE_BIN names is the one resolved' ($c.Shim -ceq "$other\claude.cmd" -and $c.Problem -match 'no claude\.exe behind') ($c | Out-String)
+        Remove-Item Env:\CLAUDE_BIN
+        Check 'claude exe: with CLAUDE_BIN unset it is the claude on PATH' ((Get-DsrClaudeBin) -ieq "$cb\claude.cmd")
         [IO.File]::WriteAllText("$cb\node_modules\@anthropic-ai\claude-code\package.json", '{ "name": "x" }')
         $c = Get-DsrClaudeExe '2.1.331'
         Check 'claude exe: an exe whose version can''t be read gives a problem and no throw' ($c.Path -ieq "$pkgBin\claude.exe" -and -not $c.Version -and $c.Problem -and -not $c.BelowMin) ($c | Out-String)
@@ -3427,6 +3465,9 @@ try {
         Check 'helper: a dependent starts once its dependency runs' ($r.Code -eq 0 -and $r.Out -match 'started app') "$($r.Out) $($r.Err)"
         $r = & $ops @('status')
         Check 'helper: status lists them' ($r.Out -match 'ping: running' -and $r.Out -match 'bad: not started') $r.Out
+        $doc = [regex]::Match([IO.File]::ReadAllText("$repoSkill\SKILL.md"), "(?m)^pwsh -NoProfile -Command '(.+) status'$")
+        $r = if ($doc.Success) { RunExe 'pwsh' @('-NoProfile', '-Command', "$($doc.Groups[1].Value) status") $f6wRoot } else { $null }
+        Check 'helper: the command SKILL.md documents finds the helper from CLAUDE_CONFIG_DIR' ($r -and $r.Out -match 'ping: running') "$($r.Out) $($r.Err)"
         $r = & $ops @('stop', 'app')
         Check 'helper: stop ends one service and drops its entry' ($r.Out -match 'stopped app' -and @((Read-Json $ledgerFile).entries).Count -eq 1 -and [bool](Get-Process -Id $pid1 -ErrorAction SilentlyContinue))
         $env:CLAUDE_CODE_SESSION_ID = ''

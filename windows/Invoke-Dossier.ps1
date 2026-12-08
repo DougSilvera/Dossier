@@ -95,8 +95,7 @@ try {
         }
     }
 
-    $bin = $env:CLAUDE_BIN
-    if (-not $bin) { $bin = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source }
+    $bin = Get-DsrClaudeBin
     if (-not $bin) { Write-DsrErr '[cc] claude not found on PATH (or set CLAUDE_BIN).'; exit 1 }
 
     if (-not (Test-Path -LiteralPath $entry.Home)) { Write-DsrErr "[cc] $($entry.Home) doesn't exist. Run Sync-Dossier.ps1 -Apply."; exit 1 }

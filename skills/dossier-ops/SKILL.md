@@ -27,10 +27,12 @@ The services an engagement runs are listed in `services.json` at its root, next 
 Start, stop and check only through the helper, from anywhere under the engagement root (or with `-Root`). Only the engagement root's `services.json` counts; one inside a repo is ignored:
 
 ```
-pwsh -NoProfile -File "$CLAUDE_CONFIG_DIR/skills/dossier-ops/dossier-ops.ps1" start <name>
-pwsh -NoProfile -File "$CLAUDE_CONFIG_DIR/skills/dossier-ops/dossier-ops.ps1" stop <name>   # or: stop -All
-pwsh -NoProfile -File "$CLAUDE_CONFIG_DIR/skills/dossier-ops/dossier-ops.ps1" status
+pwsh -NoProfile -Command '& (Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { "$HOME/.claude" }) "skills/dossier-ops/dossier-ops.ps1") start <name>'
+pwsh -NoProfile -Command '& (Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { "$HOME/.claude" }) "skills/dossier-ops/dossier-ops.ps1") stop <name>'   # or: stop -All
+pwsh -NoProfile -Command '& (Join-Path $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { "$HOME/.claude" }) "skills/dossier-ops/dossier-ops.ps1") status'
 ```
+
+The path is resolved inside `pwsh`, so the same line works from the Bash tool (where `$CLAUDE_CONFIG_DIR` is empty) and the PowerShell tool; a home with no `CLAUDE_CONFIG_DIR` falls back to `~/.claude`, as the helper does. Keep the single quotes.
 
 Never start a service with `run_in_background` or a bare `Start-Process`: only the helper records it, and only what it records is stopped when the session ends.
 
