@@ -93,6 +93,13 @@ function Add-BraceWords([string] $Text) {
     return $Text + "`n" + $done
 }
 
+function Remove-Escapes([string] $Text) {
+    # Bash drops the backslash of an escape and joins a line continuation (cl\ients is clients). In
+    # PowerShell a backslash is a separator.
+    if ($in.tool_name -eq 'PowerShell') { return $Text }
+    return [regex]::Replace($Text, '\\(?:\r?\n|(.))', '$1')
+}
+
 $deleteVerb = '(?i)^(.*[\\/])?(rm|rmdir|del|erase|rd|ri|Remove-Item|unlink|shred)(\.exe)?$|(\.|::)Delete$'
 $cdVerb = '(?i)^(cd|chdir|Set-Location|sl|pushd|Push-Location|popd|Pop-Location|cd\.\.|cd\\)$'
 $printer = '(?i)^(echo|printf|Write-Host|Write-Output|grep|rg|Select-String)(\.exe)?$'
@@ -178,7 +185,7 @@ function Hide-HeredocBody([string] $Command) {
     return $Command
 }
 
-function Hide-Pattern([string] $Command) {
+function Hide-Pattern([string] $Command, [bool] $Keep = $false) {
     # The quoted pattern of grep, rg, sed or Select-String is text to match, not a path. Where the
     # masker can't read the command for certain it masks nothing: a tool other than Bash or
     # PowerShell, a heredoc, or $( ${ $[ <( >( or a backtick (in PowerShell $( @( or a here-string).
@@ -241,7 +248,7 @@ function Hide-Pattern([string] $Command) {
         elseif ($v -cmatch '^["'']-') { continue }
         elseif (-not $given) { $mask = $true; $given = $true }
         $plain = $v -replace ($esc + '[\s\S]'), ''
-        if (-not $mask -or $plain -notmatch '["'']' -or ($plain -replace '"[^"]*"|''[^'']*''', '') -match '[<>]' -or $v -match '\$\(|`') { continue }
+        if (-not $mask -or $plain -notmatch '["'']' -or ($plain -replace '"[^"]*"|''[^'']*''', '') -match '[<>]' -or $v -match '\$\(|`' -or ($Keep -and -not $ps -and ($plain -replace '"[^"]*"|''[^'']*''', '') -match '\$[{A-Za-z_0-9@*#]')) { continue }
         if ($sed -and -not ($v -match '^''(.*)''$|^"(.*)"$' -and ($Matches[1] + $Matches[2]) -match $plainSed)) { continue }
         for ($c = $w.Index; $c -lt $w.Index + $w.Length; $c++) { $chars[$c] = ' ' }
     }
@@ -339,8 +346,9 @@ function Test-DeleteTarget([string] $Token, [string] $Base, [string] $Workspace)
     return "'$Token' is outside $Workspace"
 }
 
-function Get-DeleteVerdict([string] $Command, [string] $Cwd, [string] $Workspace) {
+function Get-DeleteVerdict([string] $Command, [string] $Cwd, [string] $Workspace, [Collections.Generic.List[object]] $Trail = $null) {
     # Why the deletes in $Command need the user's OK; nothing when every target is inside $Workspace.
+    # $Trail, when given, gets each statement's text with the folder it starts and ends in.
     $statements = (Expand-HomeVars $Command) -replace '[0-9*]?>>?\s*(&[0-9]|[^\s;|&]+)', ' ' -split '[;&\r\n]+'
     $segments = @(foreach ($st in $statements) {
         $parts = $st -split '\|'
@@ -363,6 +371,7 @@ function Get-DeleteVerdict([string] $Command, [string] $Cwd, [string] $Workspace
         foreach ($q in $tokens) {
             if ($q -match '^["''].*\s' -and (-not $printed -or $q -match '^".*(\$\(|`)')) { Get-DeleteVerdict $q.Trim('"', "'") $here $Workspace }
         }
+        $before = $here
         $at = { param($re) for ($k = 0; $k -lt $t.Count; $k++) { if ($t[$k] -match $re) { return $k } }; return -1 }
         $git = & $at '(?i)^git(\.exe)?$'; $find = & $at '(?i)^find(\.exe)?$'; $xargs = & $at '(?i)^xargs(\.exe)?$'
         $loose = { param($k) $s.Feeds -or ($xargs -ge 0 -and $k -gt $xargs) -or ($find -ge 0 -and $k -gt $find) }
@@ -386,6 +395,7 @@ function Get-DeleteVerdict([string] $Command, [string] $Cwd, [string] $Workspace
             if ($pos -eq 'maybe' -or $t[$k] -match '(?i)^(popd|Pop-Location)$' -or -not $dest.Count -or $dest -contains '(') { $here = ''; continue }
             $here = Move-Base $here $dest[-1]
         }
+        if ($null -ne $Trail) { $Trail.Add([pscustomobject]@{ Text = $seg; Before = $before; After = $here }) }
 
         $targets = @(); $base = $here; $judged = $false
         if ($git -ge 0) {
@@ -430,6 +440,17 @@ function Get-DeleteVerdict([string] $Command, [string] $Cwd, [string] $Workspace
 function Complete-Guard {
     $ws = if ($WorkspaceRoot) { Resolve-DsrRealPath $WorkspaceRoot } else { '' }
     $why = @(Get-DeleteVerdict (Hide-HeredocBody $command) $cwd $ws | Where-Object { $_ } | Select-Object -Unique)
+    # The first pass read relative words from the session's folder; a cd moves them for the statements after it.
+    # The statements are cut from the command with its patterns hidden, so a quoted | or ; isn't a cut.
+    if ($denied.Count) {
+        $trail = [Collections.Generic.List[object]]::new()
+        $null = Get-DeleteVerdict (Hide-Pattern (Hide-HeredocBody $command)) $cwd $ws $trail
+        foreach ($r in $trail) {
+            foreach ($b in @($r.Before, $r.After) | Select-Object -Unique) {
+                if ($b -and $b -ne $cwd) { Test-NamedPaths (Add-BraceWords $r.Text) $b }
+            }
+        }
+    }
     if ($why.Count) { Out-Ask ("dossier-shellguard: this delete reaches past the workspace, so it needs the user's OK: " + ($why -join '; ') + '.') }
     exit 0
 }
@@ -465,6 +486,41 @@ try {
 
     function Get-Hit([string] $Path) { foreach ($d in $denied) { if (Test-DsrUnder $Path $d) { return $d } }; return $null }
     function Get-Holder([string] $Path) { foreach ($d in $denied) { if ((Test-DsrUnder $d $Path) -and -not (Test-DsrUnder $Path $d)) { return $d } }; return $null }
+    function Test-NamedPaths([string] $Pre, [string] $Base) {
+        # A word that names a denied path, or holds a wildcard that can reach one. Relative words are
+        # read from $Base, or from the session's folder when it is empty. Quotes are dropped in a
+        # second pass, so "clients"/* is read as the one word the shell makes of it, and escapes in a third.
+        $from = if ($Base) { " (after a cd, from $Base)" }
+        $text = ConvertTo-PathText $Pre
+        $joined = ConvertTo-PathText ($Pre -replace '["'']', '')
+        $unescaped = ConvertTo-PathText ((Remove-Escapes $Pre) -replace '["'']', '')
+        $views = @($text); if ($joined -cne $text) { $views += $joined }
+        $extra = $unescaped -cne $text -and $unescaped -cne $joined
+        if ($extra) { $views += $unescaped }
+        foreach ($view in $views) {
+            foreach ($m in [regex]::Matches($view, '[^\s"''`;|&()<>,=]+')) {
+                $t = $m.Value
+                if ($t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:') { continue }
+                $wild = $t.IndexOfAny([char[]]'*?[')
+                try {
+                    if ($wild -ge 0) {
+                        # Dropping the separators of a Windows path in Bash leaves C:Temp*, which is no path.
+                        if ($extra -and $view -ceq $unescaped -and $t -match '^[A-Za-z]:[^\\]') { continue }
+                        $fixed = $t.Substring(0, $wild); $cut = $fixed.LastIndexOf('\')
+                        $fixed = if ($cut -ge 0) { $fixed.Substring(0, $cut + 1) } else { '.' }
+                        $p = Resolve-DsrPath $(if ($Base) { Join-Base $Base $fixed } else { $fixed })
+                        $h = (Get-Hit $p) ?? (Get-Holder $p)
+                        if ($h) { Out-Deny ("dossier-shellguard: the wildcard in '$t' can reach $h$from. " + ($script:why -f $h)) }
+                        continue
+                    }
+                    $p = Resolve-DsrPath $(if ($Base) { Join-Base $Base $t } else { $t })
+                } catch { continue }
+                if (-not $p) { continue }
+                $h = Get-Hit $p
+                if ($h) { Out-Deny ("dossier-shellguard: '$t' is inside $h$from. " + ($script:why -f $h)) }
+            }
+        }
+    }
     $why = 'This home''s deny rules keep it out of {0}. Don''t work around that; tell the user, who can relaunch with cc in the folder that owns it.'
 
     foreach ($d in $denied) {
@@ -488,34 +544,15 @@ try {
         }
     }
 
-    # Quotes are dropped in a second pass, so "clients"/* is read as the one word the shell makes of it.
-    $joined = ConvertTo-PathText ($pre -replace '["'']', '')
-    foreach ($m in @([regex]::Matches($text, '[^\s"''`;|&()<>,=]+')) + $(if ($joined -cne $text) { [regex]::Matches($joined, '[^\s"''`;|&()<>,=]+') })) {
-        $t = $m.Value
-        if ($t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:') { continue }
-        $wild = $t.IndexOfAny([char[]]'*?[')
-        try {
-            if ($wild -ge 0) {
-                $fixed = $t.Substring(0, $wild); $cut = $fixed.LastIndexOf('\')
-                $fixed = if ($cut -ge 0) { $fixed.Substring(0, $cut + 1) } else { '.' }
-                $p = Resolve-DsrPath $fixed
-                $h = (Get-Hit $p) ?? (Get-Holder $p)
-                if ($h) { Out-Deny ("dossier-shellguard: the wildcard in '$t' can reach $h. " + ($why -f $h)) }
-                continue
-            }
-            $p = Resolve-DsrPath $t
-        } catch { continue }
-        if (-not $p) { continue }
-        $h = Get-Hit $p
-        if ($h) { Out-Deny ("dossier-shellguard: '$t' is inside $h. " + ($why -f $h)) }
-    }
+    Test-NamedPaths $pre ''
 
     # Only what the shell runs can be recursive: not an interpreter's heredoc script. Matched before
     # ConvertTo-PathText, which turns dir's /s into a drive.
-    $runText = Expand-HomeVars (Hide-Pattern (Hide-HeredocBody $command))
+    $runText = Expand-HomeVars (Hide-Pattern (Hide-HeredocBody $command) $true)
     $shellPre = Add-BraceWords $runText
     $shellText = ConvertTo-PathText $shellPre
     $shellJoined = ConvertTo-PathText ($shellPre -replace '["'']', '')
+    $shellEsc = ConvertTo-PathText ((Remove-Escapes $shellPre) -replace '["'']', '')
     # The rest of one command: quoted words whole, escapes and line continuations, no newline or
     # separator. A quote with no partner is plain text. Bash strips quotes, so "-r" is still a flag.
     # A newline inside brackets, braces or a here-string or after a trailing comma, or an unknown
@@ -533,18 +570,28 @@ try {
     $cl = '-(?:[a-zA-Z]|"[a-zA-Z]*"|''[a-zA-Z]*'')*(?:[rR]|"[a-zA-Z]*[rR][a-zA-Z]*"|''[a-zA-Z]*[rR][a-zA-Z]*'')'
     $dp = 'de(?:p(?:t(?:h)?)?)?(?![A-Za-z])'
     $sp = '(?<=[\s(])@[A-Za-z_]'
+    # In Bash an unquoted $var may hold a flag (x="-r ."; grep foo $x).
+    $var = if ($ps) { '(?!)' } else { '\$(?<=[\s(](?:[^\s"''\\$]|\\[\s\S]|\$(?![{A-Za-z_0-9@*#''])|\$''(?:[^''\\]|\\[\s\S])*''|''[^'']*''|"(?:[^"\\]|\\[\s\S])*")*\$)\{?[A-Za-z_0-9@*#]' }
     $flag = '(?:<open>-(?:r|<dp>)|<sp>)'
     $dir = 'dir\b<tail>(<flag>|(?<=(?:\s|\bdir)(?:/[^\s/;|&"'']*)*)/s(?=[\s/;|&)"'']|$))'
-    $verbs = '((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=<e>)|Copy-Item\b<tail>(?:<open>-r|<sp>)|cp\s+<cl>|grep\s<tail>(?:<open><cl>|<open>-[a-zA-Z]*d\s*["'']?rec)|ls\s<tail>(?:<open><cl>|<open>-<dp>|<sp>)|Get-ChildItem\b<tail><flag>|gci\b<tail><flag>|<dir>|Select-String\b<tail><open>-r)'
+    $verbs = '((rg|ag|find|tree|du|robocopy|xcopy|tar|zip|7z|Compress-Archive)(?=<e>)|Copy-Item\b<tail>(?:<open>-r|<sp>)|cp\s+(?:<cl>|<tail><var>)|grep\s<tail>(?:<open><cl>|<open>-[a-zA-Z]*d\s*["'']?rec|<var>)|ls\s<tail>(?:<open><cl>|<open>-<dp>|<sp>|<var>)|Get-ChildItem\b<tail><flag>|gci\b<tail><flag>|<dir>|Select-String\b<tail><open>-r)'
     # A quoted command after a shell's -c (sh -c "rg x") is a command too, and so is perl's
-    # system qq{rg x}, exec { "rg" } ... and system rg => "x".
-    $recursive = '(?i)(^|[\s;|&(])<v1>|["''](?<=(?:/[ck]|-[a-zA-Z]*[ck]|-Command|\b(?:system|spawn|exec|popen)[\s({]*)\s*.)<v2>|(?<=\b(?:system|spawn|exec|popen)[\s(]*q[qw]?)[^\w\s]<v2>|(?<=\b(?:system|spawn|exec)\s+)<v3>'.Replace('<v1>', $verbs.Replace('<e>', '\s|$')).Replace('<v2>', $verbs.Replace('<e>', '[\s"''}\])>]|$')).Replace('<v3>', $verbs.Replace('<e>', '\s|$|=>')).Replace('<dir>', $dir).Replace('<flag>', $flag).Replace('<dp>', $dp).Replace('<sp>', $sp).Replace('<cl>', $cl).Replace('<tail>', $tail).Replace('<open>', $open)
+    # system qq{rg x}, exec { "rg" } ..., system { $p } "rg", "x" and system rg => "x".
+    $recursive = '(?i)(^|[\s;|&(])<v1>|["''](?<=(?:/[ck]|-[a-zA-Z]*[ck]|-Command|\b(?:system|spawn|exec|popen)(?:[\s(]*\{[^{}]*\})?[\s({]*)\s*.)<v2>|(?<=\b(?:system|spawn|exec|popen)(?:[\s(]*\{[^{}]*\})?[\s(]*q[qw]?)[^\w\s]<v2>|(?<=\b(?:system|spawn|exec)\s+)<v3>'.Replace('<v1>', $verbs.Replace('<e>', '\s|$')).Replace('<v2>', $verbs.Replace('<e>', '[\s"''}\])>]|$')).Replace('<v3>', $verbs.Replace('<e>', '\s|$|=>')).Replace('<dir>', $dir).Replace('<flag>', $flag).Replace('<dp>', $dp).Replace('<sp>', $sp).Replace('<var>', $var).Replace('<cl>', $cl).Replace('<tail>', $tail).Replace('<open>', $open)
     # Where the broad form applies, a ; | or & inside quotes doesn't end the command either.
-    $scan = if ($broad) { [regex]::Replace($runText, $(if ($ps) { '"(?:[^"`]|`[\s\S])*"' } else { '"(?:[^"\\]|\\[\s\S])*"' }) + '|''[^'']*''', { param($q) $q.Value -replace '[;|&]', ' ' }) } else { $runText }
+    # The words a brace list makes are read too, unless they are too many to match in time.
+    $scanText = if ($shellPre.Length -le 10000) { $shellPre } else { $runText }
+    $scan = if ($broad) { [regex]::Replace($scanText, $(if ($ps) { '"(?:[^"`]|`[\s\S])*"' } else { '"(?:[^"\\]|\\[\s\S])*"' }) + '|''[^'']*''', { param($q) $q.Value -replace '[;|&]', ' ' }) } else { $scanText }
     # Text past the cap is too long to match in the hook's time, so it counts as recursive.
-    $long = $runText.Length -gt 5000
+    $long = $runText.Length -gt 5000 -or $shellPre.Length -gt 10000
+    # Text piped into a shell runs as commands, quoted or not (echo "rg x ." | sh).
+    if (-not $long) {
+        foreach ($st in ($runText -split '[;&\r\n]+')) {
+            if (@($st -split '\|' | Select-Object -Skip 1 | Where-Object { Test-ShellFeed $_ }).Count) { $scan += "`n" + ($scan -replace '["'']', ''); break }
+        }
+    }
     if ($long -or $scan -match $recursive) {
-        $holders = @(foreach ($t in (($shellText -split '[\s"''`;|&()<>,={}]+') + $(if ($shellJoined -cne $shellText) { $shellJoined -split '[\s"''`;|&()<>,={}]+' }))) {
+        $holders = @(foreach ($t in (($shellText -split '[\s"''`;|&()<>,={}]+') + $(if ($shellJoined -cne $shellText) { $shellJoined -split '[\s"''`;|&()<>,={}]+' }) + $(if ($shellEsc -cne $shellText -and $shellEsc -cne $shellJoined) { $shellEsc -split '[\s"''`;|&()<>,={}]+' }))) {
             if (-not $t -or $t.StartsWith('-') -or $t -match '^[A-Za-z][A-Za-z0-9+.-]+:' -or $t.IndexOfAny([char[]]'*?[') -ge 0) { continue }
             try { $p = Resolve-DsrPath $t } catch { continue }
             if ($p -and (Test-Path -LiteralPath $p)) { $p }

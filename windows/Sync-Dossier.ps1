@@ -363,8 +363,8 @@ function Sync-Settings($Entry) {
     $cmd = (Get-DsrShellGuardCommand) + ' -WorkspaceRoot "' + $reg.WorkspaceRoot.Replace('\', '/') + '"'
     $groups = @(); if ($s.hooks.Contains('PreToolUse')) { $groups = @($s.hooks.PreToolUse | Where-Object { $null -ne $_ }) }
     $has = $false
-    foreach ($g in $groups) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-shellguard.ps1*') { $has = $true; $h.command = $cmd; $g.matcher = 'Bash|PowerShell' } } }
-    if (-not $has) { $groups += [ordered]@{ matcher = 'Bash|PowerShell'; hooks = @([ordered]@{ type = 'command'; command = $cmd }) } }
+    foreach ($g in $groups) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-shellguard.ps1*') { $has = $true; $h.command = $cmd; $h.onFailure = 'block'; $g.matcher = 'Bash|PowerShell' } } }
+    if (-not $has) { $groups += [ordered]@{ matcher = 'Bash|PowerShell'; hooks = @([ordered]@{ type = 'command'; command = $cmd; onFailure = 'block' }) } }
     $s.hooks.PreToolUse = $groups
 
     $groups = @(); if ($s.hooks.Contains('PreSkillShellCommand')) { $groups = @($s.hooks.PreSkillShellCommand | Where-Object { $null -ne $_ }) }

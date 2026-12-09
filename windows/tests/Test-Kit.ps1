@@ -245,6 +245,7 @@ try {
     Check 'firm guard hook' (($fz.hooks.SessionStart | ConvertTo-Json -Depth 8) -match 'dossier-guard')
     $sg = @($fz.hooks.PreToolUse | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-shellguard' })
     Check 'firm shell guard hook on Bash and PowerShell' ($sg.Count -eq 1 -and $sg[0].matcher -eq 'Bash|PowerShell')
+    Check 'firm shell guard hook blocks when the guard fails' ($sg.Count -eq 1 -and $sg[0].hooks[0].onFailure -ceq 'block')
     $ac = Read-Json "$tmp\.claude-homes\acme\settings.json"
     Check 'client denies other client and hub' ($widgetRule -in $ac.permissions.deny -and $hubRule -in $ac.permissions.deny)
     Check 'client denies other homes and the firm state file' ($widgetHomeRule -in $ac.permissions.deny -and $firmHomeRule -in $ac.permissions.deny -and $firmStateRule -in $ac.permissions.deny)
@@ -1301,6 +1302,112 @@ try {
         @{ n = 'a perl heredoc with system qq{ls x}'; c = 'perl - <<''EOF''<NL>system qq{ls x};<NL>EOF'; d = $ws; want = 'allow' }
         @{ n = 'a perl heredoc with exec { "ls" } LIST'; c = 'perl - <<''EOF''<NL>exec { "ls" } "ls", "x";<NL>EOF'; d = $ws; want = 'allow' }
         @{ n = 'a perl heredoc with rg=> in a hash and exec { here } in text'; c = 'perl - <<''EOF''<NL>my %h = (rg=>1); print "exec { here }"; my $x = q(rg x);<NL>EOF'; d = $ws; want = 'allow' }
+        # a cd moves where relative words resolve for the statements after it
+        @{ n = 'from hub, cd to the clients folder, then cat of a denied root''s file'; c = 'cd ../clients && cat acme/a'; want = 'deny' }
+        @{ n = 'from hub, cd then cat after a semicolon'; c = 'cd ../clients; cat acme/a'; want = 'deny' }
+        @{ n = 'from hub, cd then cat on the next line'; c = 'cd ../clients<NL>cat acme/a'; want = 'deny' }
+        @{ n = 'from hub, pushd then cat'; c = 'pushd ../clients && cat acme/a'; want = 'deny' }
+        @{ n = 'from hub, cd then a wildcard over the denied root'; c = 'cd ../clients && cat */a'; want = 'deny' }
+        @{ n = 'from hub, cd into the clients folder and then into the denied root'; c = 'cd ../clients; cd acme; cat a'; want = 'deny' }
+        @{ n = 'from hub, cd through ~ then ls of a denied root'; c = 'cd ~/workspace/clients && ls acme'; want = 'deny' }
+        @{ n = 'from hub, cd up then a relative path to a denied root'; c = 'cd .. && cat clients/acme/a'; want = 'deny' }
+        @{ n = 'from hub, cd into a sibling then a parent-relative path to a denied root'; c = 'cd ../clients/widgetco && cat ../acme/a'; want = 'deny' }
+        @{ n = 'from hub, cd then a quoted folder name'; c = 'cd ../clients && cat "acme"/a'; want = 'deny' }
+        @{ n = 'from hub, cd then a brace list'; c = 'cd ../clients && cat ac{me,x}/a'; want = 'deny' }
+        @{ n = 'from hub, cd inside bash -c then cat'; c = 'bash -c "cd ../clients && cat acme/a"'; want = 'deny' }
+        @{ n = 'from hub, cd in a subshell then cat'; c = '(cd ../clients && cat acme/a)'; want = 'deny' }
+        @{ n = 'from hub, PowerShell Set-Location then Get-Content'; c = 'Set-Location ../clients; Get-Content acme/a'; t = 'PowerShell'; want = 'deny' }
+        @{ n = 'from hub, PowerShell sl then gc'; c = 'sl ../clients; gc acme\a'; t = 'PowerShell'; want = 'deny' }
+        @{ n = 'from hub, cd to the clients folder, then cat of an allowed client'; c = 'cd ../clients && cat widgetco/CLAUDE.md'; want = 'allow' }
+        @{ n = 'from hub, cd up then cat of a file in hub'; c = 'cd .. && cat hub/x'; want = 'allow' }
+        @{ n = 'from hub, cd to the clients folder then echo'; c = 'cd ../clients && echo hi'; want = 'allow' }
+        @{ n = 'from hub, cd into an allowed client then ls'; c = 'cd ../clients/widgetco && ls'; want = 'allow' }
+        @{ n = 'from hub, cd out and back, then cat of a file in hub'; c = 'cd ../clients && ls widgetco; cd ../hub; cat x'; want = 'allow' }
+        @{ n = 'from hub, an echoed cd does not move the folder'; c = 'echo cd ../clients; cat acme/a'; want = 'allow' }
+        @{ n = 'from hub, a cd then grep with a quoted pattern holding a pipe and a regex'; c = 'cd ../hub && grep -E ''a|\d*'' x'; want = 'allow' }
+        @{ n = 'from hub, a cd into a folder that holds a denied root, then grep with a quoted pattern holding a pipe'; c = 'cd .. && grep -E ''a|b?'' x'; want = 'allow' }
+        @{ n = 'from hub, a cd then a quoted pattern holding a pipe, then a denied path'; c = 'cd ../clients && grep -E ''a|b'' acme/a'; want = 'deny' }
+        @{ n = 'from hub, a PowerShell cd then Select-String with a pattern holding a pipe'; c = 'cd ..\hub; Select-String -Pattern ''a|\d*'' x'; t = 'PowerShell'; want = 'allow' }
+        # braces that build the command or a flag
+        @{ n = 'a brace list builds rg'; c = '{r,}g x .'; d = $ws; want = 'deny' }
+        @{ n = 'a brace list builds grep'; c = 'gr{e,}p -r x .'; d = $ws; want = 'deny' }
+        @{ n = 'a brace list builds a flag cluster'; c = 'ls -{R,l} .'; d = $ws; want = 'deny' }
+        @{ n = 'a letter range builds a flag'; c = 'grep -{r..r} x .'; d = $ws; want = 'deny' }
+        @{ n = 'a brace list builds find'; c = 'fi{n,}d .'; d = $ws; want = 'deny' }
+        @{ n = 'a brace list builds rg, searching a folder that holds a denied root'; c = '{r,}g x ../clients'; want = 'deny' }
+        @{ n = 'a brace list of flags with no recursive one'; c = 'ls -{l,a} .'; d = $ws; want = 'allow' }
+        @{ n = 'a brace list of words from a folder that holds a denied root'; c = 'echo {x,y}'; d = $ws; want = 'allow' }
+        @{ n = 'a brace list builds rg, searching a folder of its own'; c = '{r,}g x .'; want = 'allow' }
+        @{ n = 'a brace list builds rg, padded past the cap'; c = '{r,}g x . ; echo ' + ('a' * 100) + ('{a,b}' * 7); d = $ws; want = 'deny' }
+        @{ n = 'a brace list builds a flag cluster, padded past the cap'; c = 'ls -{R,l} . ; echo ' + ('a' * 100) + ('{a,b}' * 7); d = $ws; want = 'deny' }
+        @{ n = 'a padded brace list with no recursive command'; c = 'ls -l . ; echo ' + ('a' * 100) + ('{a,b}' * 5); d = $ws; want = 'allow' }
+        # a backslash escape inside a name
+        @{ n = 'from hub, a brace list and an escape build a folder name'; c = 'cat ../cl{i,}e\nts/acme/a'; want = 'deny' }
+        @{ n = 'from hub, an escape inside a folder name'; c = 'cat ../cl\ients/acme/a'; want = 'deny' }
+        @{ n = 'from hub, an escape inside the last name'; c = 'cat ../clients/ac\me/a'; want = 'deny' }
+        @{ n = 'from hub, a line continuation inside a folder name'; c = 'cat ../cl\<NL>ients/acme/a'; want = 'deny' }
+        @{ n = 'from hub, rg x on a folder name with an escape'; c = 'rg x ../cl\ients'; want = 'deny' }
+        @{ n = 'from hub, an escape inside the name of an allowed client'; c = 'cat ../cl\ients/widgetco/a'; want = 'allow' }
+        @{ n = 'from hub, a PowerShell backslash is a separator'; c = 'cat ../cl\ients/acme/a'; t = 'PowerShell'; want = 'allow' }
+        @{ n = 'from hub, an escape inside a folder name before a wildcard'; c = 'cat ../cl\ients/*/a'; want = 'deny' }
+        @{ n = 'a Windows path with a wildcard in Bash is no bare wildcard'; c = 'ls C:\Temp\*.log'; d = $ws; want = 'allow' }
+        # perl's system { $p } LIST
+        @{ n = 'a perl heredoc with system { $p } "rg", "x"'; c = 'perl - <<''EOF''<NL>system { $p } "rg", "x";<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with system {$p} ''rg'', ''x'''; c = 'perl - <<''EOF''<NL>system {$p} ''rg'', ''x'';<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with exec { $p } qq{rg x}'; c = 'perl - <<''EOF''<NL>exec { $p } qq{rg x};<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with exec { $p } qw(rg x)'; c = 'perl - <<''EOF''<NL>exec { $p } qw(rg x);<NL>EOF'; d = $ws; want = 'deny' }
+        @{ n = 'a perl heredoc with system { $p } "ls", "x"'; c = 'perl - <<''EOF''<NL>system { $p } "ls", "x";<NL>EOF'; d = $ws; want = 'allow' }
+        @{ n = 'a perl heredoc that prints system { $p } and indexes a hash'; c = 'perl - <<''EOF''<NL>print "system { $p }"; print $h{system};<NL>EOF'; d = $ws; want = 'allow' }
+        # text piped into a shell is a command
+        @{ n = 'echo of a recursive command piped into sh'; c = 'echo "rg -r secret ." | sh'; d = $ws; want = 'deny' }
+        @{ n = 'printf of a recursive command piped into bash'; c = 'printf ''rg x .\n'' | bash'; d = $ws; want = 'deny' }
+        @{ n = 'echo piped into sudo sh'; c = 'echo ''rg x .'' | sudo sh'; d = $ws; want = 'deny' }
+        @{ n = 'a quoted recursive command piped into iex'; c = '"rg x ." | iex'; t = 'PowerShell'; d = $ws; want = 'deny' }
+        @{ n = 'a quoted recursive command printed, not piped into a shell'; c = 'echo "rg x ." | cat'; d = $ws; want = 'allow' }
+        @{ n = 'a quoted harmless command piped into sh'; c = 'echo "ls" | sh'; d = $ws; want = 'allow' }
+        @{ n = 'a quoted recursive command piped into sh, from a folder of its own'; c = 'echo "rg x ." | sh'; want = 'allow' }
+        # a flag smuggled through a variable
+        @{ n = 'grep with an unquoted variable'; c = 'x="-r ."; grep foo $x'; d = $ws; want = 'deny' }
+        @{ n = 'ls with an unquoted variable'; c = 'x="-R ."; ls $x'; d = $ws; want = 'deny' }
+        @{ n = 'cp with an unquoted variable'; c = 'x="-r a b"; cp $x'; d = $ws; want = 'deny' }
+        @{ n = 'grep with an unquoted ${variable}'; c = 'grep foo ${x}'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a quoted variable'; c = 'grep foo "$x"'; d = $ws; want = 'allow' }
+        @{ n = 'grep with a single-quoted $x'; c = 'grep foo ''$x'''; d = $ws; want = 'allow' }
+        @{ n = 'a PowerShell variable is no flag'; c = 'gci $x'; t = 'PowerShell'; d = $ws; want = 'allow' }
+        @{ n = 'grep with an unquoted variable, from a folder with nothing denied'; c = 'x="-r ."; grep foo $x'; want = 'allow' }
+        @{ n = 'echo of a variable'; c = 'echo $x'; d = $ws; want = 'allow' }
+        @{ n = 'grep with a variable glued to a dash'; c = 'x=r; grep -$x foo .'; d = $ws; want = 'deny' }
+        @{ n = 'ls with a variable glued to a dash'; c = 'x=R; ls -$x'; d = $ws; want = 'deny' }
+        @{ n = 'cp with a variable glued to a dash'; c = 'x=R; cp -$x a b'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a positional parameter'; c = 'set -- -r .; grep foo $1'; d = $ws; want = 'deny' }
+        @{ n = 'grep with $@'; c = 'set -- -r .; grep foo $@'; d = $ws; want = 'deny' }
+        @{ n = 'ls with $*'; c = 'ls $*'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a quoted $1'; c = 'grep foo "$1"'; d = $ws; want = 'allow' }
+        @{ n = 'grep with a variable inside a flag'; c = 'x=r; grep -i$x foo .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a braced variable inside a flag'; c = 'x=r; grep -i${x} foo .'; d = $ws; want = 'deny' }
+        @{ n = 'ls with a variable at the end of a flag'; c = 'x=R; ls -l$x'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable glued to a word'; c = 'x='' -r''; grep foo$x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with an escaped variable'; c = 'grep foo \$x'; d = $ws; want = 'allow' }
+        @{ n = 'grep with a variable after a single-quoted part'; c = 'x='' -r''; grep ''foo''$x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable after a double-quoted part'; c = 'x='' -r''; grep "foo"$x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable after an escape'; c = 'x='' -r''; grep a\b$x .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable after an empty quote in a flag'; c = 'x=r; grep -i''''$x foo .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable after a quoted letter in a flag'; c = 'x=r; grep -"i"$x foo .'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a variable after a $-quoted letter in a flag'; c = 'x=r; grep -$''i''$x foo .'; d = $ws; want = 'deny' }
+        @{ n = 'cp with a variable after an empty quote in a flag'; c = 'x=r; cp -a''''$x a b'; d = $ws; want = 'deny' }
+        @{ n = 'ls with a variable after an empty double quote in a flag'; c = 'x=R; ls -l""$x'; d = $ws; want = 'deny' }
+        @{ n = 'grep with a single-quoted word holding $x'; c = 'grep ''a$x'' foo'; d = $ws; want = 'allow' }
+        @{ n = 'a quoted wildcard-looking pattern glued to $x, from a harmless folder'; c = 'grep ''\d*''$x f'; want = 'allow' }
+        @{ n = 'a quoted \w* pattern glued to $x, from a harmless folder'; c = 'grep ''\w*''$x f'; want = 'allow' }
+        @{ n = 'grep -E with an alternation glued to $x, from a harmless folder'; c = 'grep -E ''a|\d*''$x f'; want = 'allow' }
+        @{ n = 'grep -e with an alternation glued to $x, from a harmless folder'; c = 'grep -e ''a|\d*''$x f'; want = 'allow' }
+        @{ n = 'grep -E with \s+ glued to $x, from a harmless folder'; c = 'grep -E ''^\s+|\d*''$x f'; want = 'allow' }
+        @{ n = 'grep -E pattern glued to $1, from a harmless folder'; c = 'grep -E ''\d*''$1 f'; want = 'allow' }
+        @{ n = 'grep -E pattern glued to $@, from a harmless folder'; c = 'grep -E ''\d*''$@ f'; want = 'allow' }
+        @{ n = 'rg alternation glued to $x, from a harmless folder'; c = 'rg ''a|\d*''$x f'; want = 'allow' }
+        @{ n = 'cd then grep -E alternation glued to $x, from a harmless folder'; c = 'cd ../hub && grep -E ''a|\d*''$x f'; want = 'allow' }
+        @{ n = 'a quoted pattern with ; and a path glued to $x, from a harmless folder'; c = 'grep ''a;cat ../clients/acme/a''$x f'; want = 'allow' }
+        @{ n = 'a quoted path pattern glued to $x, from a harmless folder'; c = 'grep ''../clients/acme''$x f'; want = 'allow' }
     )
     foreach ($c in $textCases) { $c.c = $c.c.Replace('<NL>', "`n").Replace('<OUT>', $outPosix).Replace('<TMP>', $tmpPosix) }
     $rs = ShellMany @($textCases | ForEach-Object { , @($_.c, ($_.d ?? $hubDir), '', $ws, ($_.t ?? 'Bash')) })
@@ -1557,6 +1664,16 @@ try {
     Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
     $d = Run 'Test-Dossier.ps1'
     Check 'sync repairs a shell guard hook under the wrong matcher' ($d.Code -eq 0 -and $d.Out -notmatch 'has a matcher that skips') $d.Out
+    foreach ($ev in 'PreToolUse', 'PreSkillShellCommand') {
+        $s = Read-Json "$tmp\.claude\settings.json"
+        foreach ($g in @($s.hooks[$ev])) { foreach ($h in @($g.hooks)) { if ([string]$h.command -like '*dossier-shellguard.ps1*') { $h.Remove('onFailure') } } }
+        [IO.File]::WriteAllText("$tmp\.claude\settings.json", ($s | ConvertTo-Json -Depth 32))
+        $d = Run 'Test-Dossier.ps1'
+        Check "doctor fails a shell guard hook on $ev with no onFailure block" ($d.Code -eq 1 -and $d.Out -match "FAIL\s+\[firm\] shell guard hook on $ev in .* no onFailure") $d.Out
+        Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+        $d = Run 'Test-Dossier.ps1'
+        Check "sync restores onFailure block on a shell guard hook on $ev" ($d.Code -eq 0 -and $d.Out -notmatch 'no onFailure') $d.Out
+    }
     foreach ($m in @('startup', 'resume', 'clear|compact', 'Startup|Resume', 'startup|resume')) {
         Set-GuardMatcher 'SessionStart' 'dossier-guard' $m
         $d = Run 'Test-Dossier.ps1'

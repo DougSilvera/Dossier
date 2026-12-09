@@ -151,6 +151,9 @@ foreach ($e in $scopeEntries) {
     elseif (-not (Test-DsrHooked $s 'PreToolUse' "dossier-shellguard.ps1`" -WorkspaceRoot `"$($reg.WorkspaceRoot.Replace('\', '/'))`"" $shellTools)) { Report 'WARN' "$tag shell guard hook doesn't pass -WorkspaceRoot $($reg.WorkspaceRoot), so every delete asks (Sync-Dossier -Apply)" }
     if (-not (Test-DsrHooked $s 'PreSkillShellCommand' 'dossier-shellguard.ps1')) { Report 'FAIL' "$tag shell guard hook not wired on PreSkillShellCommand in $settingsFile, so a skill's injected commands go unchecked (Sync-Dossier -Apply)" }
     elseif (-not (Test-DsrHooked $s 'PreSkillShellCommand' 'dossier-shellguard.ps1' $shellTools)) { Report 'FAIL' "$tag shell guard hook on PreSkillShellCommand in $settingsFile has a matcher that skips Bash or PowerShell, so a skill's injected commands go unchecked (Sync-Dossier -Apply)" }
+    foreach ($ev in 'PreToolUse', 'PreSkillShellCommand') {
+        if (@(@($s.hooks.$ev) | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -like '*dossier-shellguard.ps1*' -and $_.onFailure -cne 'block' }).Count) { Report 'FAIL' "$tag shell guard hook on $ev in $settingsFile has no onFailure `"block`", so a guard timeout or crash lets the command through (Sync-Dossier -Apply)" }
+    }
 
     $isMap = $s -is [System.Collections.IDictionary]
     $sl = if ($isMap -and $s.Contains('statusLine')) { $s.statusLine } else { $null }
