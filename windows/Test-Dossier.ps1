@@ -203,6 +203,24 @@ foreach ($e in $scopeEntries) {
         elseif (-not (Test-DsrHooked $s 'SessionStart' 'dossier-opsend.ps1')) { Report 'WARN' "$tag no SessionStart hook to report services a crashed session left running in $settingsFile (Sync-Dossier -Apply)" }
         else { Report 'ok' "$tag ops hooks in place" }
     }
+    $guiScript = Join-Path $e.Home 'dossier-gui\bin\dossier-gui-hook.ps1'
+    $guiHave = Test-DsrScoped $guiScript Leaf
+    $guiWant = @('SessionStart', 'SubagentStart', 'SubagentStop', 'Notification')
+    $guiWired = @(if ($s -is [System.Collections.IDictionary] -and $s.hooks -is [System.Collections.IDictionary]) { @($s.hooks.Keys) | Where-Object { Test-DsrHooked $s $_ 'dossier-gui-hook.ps1' } })
+    if (-not $e.Gui.Enabled) {
+        if ($guiWired.Count) { Report 'FAIL' "$tag GUI hooks ($($guiWired -join ', ')) are in $settingsFile, but the GUI is disabled for this home (Sync-Dossier -Apply)" }
+    } elseif ($guiWired.Count -and -not $guiHave) {
+        Report 'FAIL' "$tag GUI hooks ($($guiWired -join ', ')) are in $settingsFile, but $guiScript doesn't exist, so each of those events runs a missing script (Sync-Dossier -Apply)"
+    } elseif (-not $guiHave) {
+        Report 'ok' "$tag GUI hooks not installed: $guiScript doesn't exist yet (the console installer writes it)"
+    } else {
+        $guiMissing = @($guiWant | Where-Object { $_ -cnotin $guiWired }); $guiExtra = @($guiWired | Where-Object { $_ -cnotin $guiWant })
+        if ($guiMissing.Count -or $guiExtra.Count) { Report 'WARN' "$tag GUI hooks in $settingsFile are out of date$(if ($guiMissing.Count) { "; missing: $($guiMissing -join ', ')" })$(if ($guiExtra.Count) { "; not wanted: $($guiExtra -join ', ')" }) (Sync-Dossier -Apply)" }
+        else { Report 'ok' "$tag GUI hooks in place" }
+    }
+    $permHooks = @(if ($isMap -and $s.hooks -is [System.Collections.IDictionary]) { @($s.hooks.PermissionRequest) | ForEach-Object { $_.hooks } | Where-Object { $null -ne $_ } })
+    if (@($permHooks | Where-Object { [string]$_.command -like '*dossier-gui*' }).Count) { Report 'FAIL' "$tag a PermissionRequest hook names the GUI in $settingsFile; it would race the host's own prompt and decide for you" }
+    elseif ($permHooks.Count) { Report 'WARN' "$tag a PermissionRequest hook is in $settingsFile; it races the host's prompt, so whichever decides first applies" }
     Test-ServicesFile $e
     $lead = @($agents | Where-Object Role -eq 'lead' | ForEach-Object Name) | Select-Object -First 1
     if ($lead -and (-not $s -or $s.agent -ne $lead)) { Report 'WARN' "$tag main session should run as '$lead', but $settingsFile doesn't set it (Sync-Dossier -Apply)" }

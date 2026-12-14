@@ -1,4 +1,4 @@
-# Dossier.ps1 - dot-source from $PROFILE to get cc, cc-<key>, and a routed `claude`:
+# Dossier.ps1 - dot-source from $PROFILE to get cc, cc-<key>, a routed `claude` and dossier-console:
 #   . C:\path\to\dossier\windows\Dossier.ps1
 # For Git Bash, source ../dossier.bash instead.
 #
@@ -15,6 +15,14 @@ if (-not $env:DOSSIER_NO_CLAUDE_SHIM) {
 }
 
 . (Join-Path $PSScriptRoot 'Dossier.Common.ps1')
+
+function global:dossier-console {
+    if (Test-DsrInsideClaude) { Write-DsrErr 'dossier-console: refused inside a Claude session. Run it from your own terminal.'; $global:LASTEXITCODE = 1; return }
+    $launcher = Join-Path $env:LOCALAPPDATA 'Dossier\console\bin\Console.ps1'
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { Write-DsrErr "dossier-console: the console isn't installed ($launcher is missing). Run the console installer from your own terminal."; $global:LASTEXITCODE = 1; return }
+    & pwsh -NoProfile -STA -File $launcher @args
+}
+
 try {
     foreach ($e in (Read-DsrRegistry).Entries) {
         Set-Item -Path "function:global:cc-$($e.Key)" -Value ([ScriptBlock]::Create("& (Join-Path `$global:DossierDir 'Invoke-Dossier.ps1') --account '$($e.Key)' @args"))

@@ -3949,6 +3949,133 @@ try {
     Drop-Leftovers 'f8e', 'f8w'
     Write-Registry @($acme, $widget)
     }
+
+    if (Section 'F9: GUI hooks in Sync and the doctor, the dossier-console function') {
+    $f9e = [ordered]@{ key = 'f9e'; name = 'F9E'; root = '~/workspace/clients/f9e'; seat = 'enterprise'; expectEmail = 'me@f9e.test' }
+    $f9w = Client @{ key = 'f9w'; root = '~/workspace/clients/f9w'; expectEmail = 'me@firm.test' }
+    $f9o = Client @{ key = 'f9o'; root = '~/workspace/clients/f9o'; expectEmail = 'me@firm.test'; gui = $false }
+    $f9n = Client @{ key = 'f9n'; root = '~/workspace/clients/f9n'; expectEmail = 'me@firm.test' }
+    $f9h = { param($k) "$tmp\.claude-homes\$k" }
+    $f9script = { param($k) "$(& $f9h $k)\dossier-gui\bin\dossier-gui-hook.ps1" }
+    $f9hooks = { param($k) (Read-Json "$(& $f9h $k)\settings.json").hooks }
+    $f9ours = { param($hk, $ev) @($hk[$ev] | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -like '*dossier-gui-hook.ps1*' }) }
+    $f9events = 'SessionStart', 'SubagentStart', 'SubagentStop', 'Notification'
+    $f9put = { param($k, $edit) $f = "$(& $f9h $k)\settings.json"; $sj = Read-Json $f; & $edit $sj; [IO.File]::WriteAllText($f, ($sj | ConvertTo-Json -Depth 32)) }
+    $f9strip = { param($sj) foreach ($ev in $f9events) { if ($sj.hooks.Contains($ev)) { $sj.hooks[$ev] = @($sj.hooks[$ev] | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -notmatch 'dossier-gui-hook' }) } } }
+    $f9doctor = { param($k) Run 'Test-Dossier.ps1' @('-Scope', $k) }
+
+    Write-Registry @($f9e, $f9w, $f9o, $f9n)
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'gui hooks: sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
+    $none = $true
+    foreach ($k in 'f9e', 'f9w', 'f9o', 'f9n') { if ((Get-Content -Raw "$(& $f9h $k)\settings.json") -match 'dossier-gui-hook') { $none = $false } }
+    if ((Get-Content -Raw "$tmp\.claude\settings.json") -match 'dossier-gui-hook') { $none = $false }
+    Check 'gui hooks: a gui-enabled home with no hook script gets none (gui defaults to enabled)' $none
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor reports a gui-enabled home with no hook script as not installed, not a FAIL' ($r.Code -eq 0 -and $r.Out -match 'ok\s+\[f9w\] GUI hooks not installed: \S+dossier-gui-hook\.ps1 doesn''t exist yet') "$($r.Out) $($r.Err)"
+    $r = & $f9doctor 'f9o'
+    Check 'gui hooks: doctor says nothing about a gui-disabled home with no hooks' ($r.Code -eq 0 -and $r.Out -notmatch 'GUI hooks') $r.Out
+
+    foreach ($k in 'f9e', 'f9w', 'f9o') { New-Item -ItemType Directory -Path (Split-Path (& $f9script $k) -Parent) -Force | Out-Null; [IO.File]::WriteAllText((& $f9script $k), '# hook') }
+    & $f9put 'f9w' {
+        param($sj)
+        $sj.hooks.Notification = @(@{ matcher = 'idle_prompt'; hooks = @(@{ type = 'command'; command = 'echo mine-notify' }) })
+        $sj.hooks.SubagentStop = @(@{ hooks = @(@{ type = 'command'; command = 'echo mine-stop' }) })
+        $sj.hooks.Stop = @(@{ hooks = @(@{ type = 'command'; command = 'echo mine-stopped' }) })
+    }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'gui hooks: sync with the scripts in place exits 0' ($r.Code -eq 0 -and $r.Out -match 'GUI hooks') "$($r.Out) $($r.Err)"
+    foreach ($k in 'f9w', 'f9e') {
+        $hk = & $f9hooks $k
+        $cmd = "pwsh -NoProfile -File `"$((& $f9h $k).Replace('\', '/'))/dossier-gui/bin/dossier-gui-hook.ps1`""
+        $good = $true
+        foreach ($ev in $f9events) {
+            $o = @(& $f9ours $hk $ev)
+            $grp = @($hk[$ev] | Where-Object { ($_.hooks | ConvertTo-Json -Depth 4) -match 'dossier-gui-hook' })
+            if ($o.Count -ne 1 -or $o[0].command -cne $cmd -or $o[0].type -cne 'command' -or $o[0].async -ne $true -or $grp[0].Contains('matcher')) { $good = $false }
+        }
+        Check "gui hooks: $k has the four hooks, command type, async, forward-slash pinned path, no matcher" $good ($hk | ConvertTo-Json -Depth 8)
+        Check "gui hooks: $k has no PermissionRequest hook, and none on Stop or SessionEnd" (-not $hk.Contains('PermissionRequest') -and @(& $f9ours $hk 'Stop').Count -eq 0 -and @(& $f9ours $hk 'SessionEnd').Count -eq 0)
+        Check "gui hooks: $k keeps its guard hook" (($hk.SessionStart | ConvertTo-Json -Depth 8) -match 'dossier-guard')
+        $m = Read-Json "$(& $f9h $k)\dossier.managed.json"
+        Check "gui hooks: $k records the four events in dossier.managed.json" (($m.guiHooks -join ',') -ceq ($f9events -join ','))
+    }
+    $hk = & $f9hooks 'f9w'
+    Check 'gui hooks: a hook of the user''s own on the same events, and on Stop, is untouched' (($hk.Notification | ConvertTo-Json -Depth 8) -match 'mine-notify' -and ($hk.Notification | ConvertTo-Json -Depth 8) -match 'idle_prompt' -and ($hk.SubagentStop | ConvertTo-Json -Depth 8) -match 'mine-stop' -and ($hk.Stop | ConvertTo-Json -Depth 8) -match 'mine-stopped')
+    $none = $true
+    foreach ($k in 'f9o', 'f9n') { if ((Get-Content -Raw "$(& $f9h $k)\settings.json") -match 'dossier-gui-hook') { $none = $false } }
+    if ((Get-Content -Raw "$tmp\.claude\settings.json") -match 'dossier-gui-hook') { $none = $false }
+    Check 'gui hooks: not wired in a gui-disabled home with the script, a home without it, or the firm home' $none
+    $r = Run 'Sync-Dossier.ps1' @()
+    Check 'gui hooks: a second sync is in sync' ($r.Out -match 'In sync\.') $r.Out
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor sees them in place' ($r.Code -eq 0 -and $r.Out -match 'ok\s+\[f9w\] GUI hooks in place') "$($r.Out) $($r.Err)"
+
+    & $f9put 'f9w' { param($sj) $sj.hooks.Remove('SubagentStart') }
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor warns that a missing one is out of date' ($r.Code -eq 0 -and $r.Out -match 'WARN\s+\[f9w\] GUI hooks in \S+ are out of date; missing: SubagentStart') "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    Check 'gui hooks: sync restores it' ($r.Code -eq 0 -and @(& $f9ours (& $f9hooks 'f9w') 'SubagentStart').Count -eq 1) "$($r.Out) $($r.Err)"
+
+    & $f9put 'f9w' { param($sj) $sj.hooks.PermissionRequest = @(@{ hooks = @(@{ type = 'command'; command = 'pwsh -File "C:/x/dossier-gui/bin/dossier-gui-hook.ps1"' }) }) }
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor FAILs a PermissionRequest hook that names the GUI' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f9w\] a PermissionRequest hook names the GUI') $r.Out
+    & $f9put 'f9w' { param($sj) $sj.hooks.PermissionRequest = @(@{ hooks = @(@{ type = 'command'; command = 'echo other' }) }) }
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor only warns about one that doesn''t' ($r.Code -eq 0 -and $r.Out -match 'WARN\s+\[f9w\] a PermissionRequest hook is in') $r.Out
+    & $f9put 'f9w' { param($sj) $sj.hooks.Remove('PermissionRequest') }
+
+    foreach ($k in 'f9e', 'f9w') { & $f9put $k $f9strip }
+    $r = Run 'Sync-Dossier.ps1' @('-Apply', '-Scope', 'f9e')
+    Check 'gui hooks: a scoped run wires its own home only' ($r.Code -eq 0 -and @(& $f9ours (& $f9hooks 'f9e') 'Notification').Count -eq 1 -and ((Get-Content -Raw "$(& $f9h 'f9w')\settings.json") -notmatch 'dossier-gui-hook')) "$($r.Out) $($r.Err)"
+    & $f9put 'f9e' $f9strip
+    $env:CLAUDECODE = '1'
+    try { $r = Run 'Sync-Dossier.ps1' @('-Apply') } finally { Remove-Item Env:\CLAUDECODE -ErrorAction SilentlyContinue }
+    Check 'gui hooks: inside a Claude session the enterprise home is skipped, a firm-account home is wired' ($r.Code -eq 2 -and ((Get-Content -Raw "$(& $f9h 'f9e')\settings.json") -notmatch 'dossier-gui-hook') -and @(& $f9ours (& $f9hooks 'f9w') 'Notification').Count -eq 1) "$($r.Out) $($r.Err)"
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+
+    Remove-Item -LiteralPath (& $f9script 'f9w')
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor FAILs hooks whose script is gone' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f9w\] GUI hooks \(.*\) are in \S+, but \S+dossier-gui-hook\.ps1 doesn''t exist') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $hk = & $f9hooks 'f9w'
+    $gone = $true; foreach ($ev in $f9events) { if (@(& $f9ours $hk $ev).Count) { $gone = $false } }
+    Check 'gui hooks: sync removes them when the script is gone, and only them' ($r.Code -eq 0 -and $gone -and ($hk.Notification | ConvertTo-Json -Depth 8) -match 'mine-notify' -and ($hk.SubagentStop | ConvertTo-Json -Depth 8) -match 'mine-stop' -and ($hk.SessionStart | ConvertTo-Json -Depth 8) -match 'dossier-guard' -and -not $hk.Contains('SubagentStart') -and -not (Read-Json "$(& $f9h 'f9w')\dossier.managed.json").Contains('guiHooks')) "$($r.Out) $($r.Err)"
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor is back to not installed' ($r.Code -eq 0 -and $r.Out -match 'ok\s+\[f9w\] GUI hooks not installed') $r.Out
+
+    [IO.File]::WriteAllText((& $f9script 'f9w'), '# hook')
+    Run 'Sync-Dossier.ps1' @('-Apply') | Out-Null
+    Write-Registry @($f9e, (Client @{ key = 'f9w'; root = '~/workspace/clients/f9w'; expectEmail = 'me@firm.test'; gui = $false }), $f9o, $f9n)
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor FAILs hooks in a gui-disabled home' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f9w\] GUI hooks \(.*\) are in \S+, but the GUI is disabled') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $hk = & $f9hooks 'f9w'
+    $gone = $true; foreach ($ev in $f9events) { if (@(& $f9ours $hk $ev).Count) { $gone = $false } }
+    Check 'gui hooks: opting out removes them and leaves the script and the user''s hooks' ($r.Code -eq 0 -and $gone -and (Test-Path (& $f9script 'f9w')) -and ($hk.Notification | ConvertTo-Json -Depth 8) -match 'mine-notify') "$($r.Out) $($r.Err)"
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor is quiet again' ($r.Code -eq 0 -and $r.Out -notmatch 'GUI hooks') $r.Out
+
+    # dossier-console
+    $dossierPs1 = Join-Path $win 'Dossier.ps1'
+    $localApp = "$tmp\f9-localapp"; $savedLocal = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $localApp
+    $consoleBin = "$localApp\Dossier\console\bin"; $ranFile = "$tmp\f9-console-ran.txt"
+    try {
+        $r = RunExe 'pwsh' @('-NoProfile', '-Command', ". '$dossierPs1'; dossier-console; exit `$LASTEXITCODE") $tmp
+        Check 'dossier-console: not installed says so, names the launcher path, exits 1' ($r.Code -eq 1 -and $r.Err -match "isn't installed" -and $r.Err.Contains("$consoleBin\Console.ps1")) "$($r.Out) $($r.Err)"
+        New-Item -ItemType Directory -Path $consoleBin -Force | Out-Null
+        [IO.File]::WriteAllText("$consoleBin\Console.ps1", "Set-Content -LiteralPath '$ranFile' -Value 'ran'`r`n`"args=`$(`$args -join ',') cmd=`$([Environment]::CommandLine)`"`r`nexit 3`r`n")
+        $r = RunExe 'pwsh' @('-NoProfile', '-Command', ". '$dossierPs1'; dossier-console a b; exit `$LASTEXITCODE") $tmp
+        Check 'dossier-console: runs the installed launcher in an STA pwsh, passes its arguments and its exit code' ($r.Code -eq 3 -and $r.Out -match 'args=a,b cmd=.* -STA ' -and (Test-Path $ranFile)) "$($r.Out) $($r.Err)"
+        Remove-Item -LiteralPath $ranFile
+        $env:CLAUDECODE = '1'
+        try { $r = RunExe 'pwsh' @('-NoProfile', '-Command', ". '$dossierPs1'; dossier-console; exit `$LASTEXITCODE") $tmp } finally { Remove-Item Env:\CLAUDECODE -ErrorAction SilentlyContinue }
+        Check 'dossier-console: refuses inside a Claude session and does not run the launcher' ($r.Code -eq 1 -and $r.Err -match 'refused inside a Claude session' -and -not (Test-Path $ranFile)) "$($r.Out) $($r.Err)"
+    } finally { $env:LOCALAPPDATA = $savedLocal }
+
+    Drop-Leftovers 'f9e', 'f9w', 'f9o', 'f9n'
+    Write-Registry @($acme, $widget)
+    }
 } finally {
     if ($substDrive) { subst "${substDrive}:" /d 2>$null | Out-Null }
     foreach ($v in $saveVars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }

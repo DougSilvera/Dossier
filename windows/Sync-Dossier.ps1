@@ -17,6 +17,9 @@
 #     home only and are tracked the same way. Every home also gets Edit-only denies on the
 #     registry (not a firm-account home when agentsEditRegistry is true) and, outside the
 #     firm home, on the roster folder.
+#   - its home's settings.json has the console's four async GUI hooks (SessionStart, SubagentStart,
+#     SubagentStop, Notification) when gui is enabled for it and <home>\dossier-gui\bin\dossier-gui-hook.ps1
+#     exists; they are removed when either stops being true. Recorded as guiHooks in dossier.managed.json.
 #   - its home's settings.json has the dossier-statusline.ps1 status line (unless the home has
 #     a statusLine of its own) and subagentPromptCacheTtl "1h" (unless the home set its own).
 #   - its home's CLAUDE.md is the personal rules file, if the registry names one. A CLAUDE.md
@@ -267,11 +270,11 @@ function Sync-SyncSkill($Entry) {
     if (-not (Test-DsrScoped $dst) -or (Read-DsrScoped $dst) -ne $want) { Step "write $dst" { Write-DsrScoped $dst $want -NoBackup } $dst -Content $want }
 }
 
-function Set-OpsHook($Groups, [bool] $Want, [string] $Command, [string] $Matcher, [int] $Timeout = 0) {
+function Set-OpsHook($Groups, [bool] $Want, [string] $Command, [string] $Matcher, [int] $Timeout = 0, [string] $Marker = 'dossier-opsend.ps1', [bool] $Async = $false) {
     $out = @(); $has = $false
     foreach ($g in @($Groups)) {
         $hooks = @($g.hooks | Where-Object { $null -ne $_ })
-        $ours = @($hooks | Where-Object { [string]$_.command -like '*dossier-opsend.ps1*' })
+        $ours = @($hooks | Where-Object { [string]$_.command -like "*$Marker*" })
         if (-not $ours.Count) { $out += $g; continue }
         if (-not $Want) {
             $rest = @($hooks | Where-Object { $_ -notin $ours })
@@ -279,13 +282,14 @@ function Set-OpsHook($Groups, [bool] $Want, [string] $Command, [string] $Matcher
             continue
         }
         $has = $true
-        foreach ($h in $ours) { $h.command = $Command; if ($Timeout) { $h.timeout = $Timeout } }
+        foreach ($h in $ours) { $h.command = $Command; if ($Timeout) { $h.timeout = $Timeout }; if ($Async) { $h.async = $true } }
         if ($Matcher) { $g.matcher = $Matcher } elseif ($g.Contains('matcher')) { $g.Remove('matcher') }
         $out += $g
     }
     if ($Want -and -not $has) {
         $h = [ordered]@{ type = 'command'; command = $Command }
         if ($Timeout) { $h.timeout = $Timeout }
+        if ($Async) { $h.async = $true }
         $g = [ordered]@{}
         if ($Matcher) { $g.matcher = $Matcher }
         $g.hooks = @($h)
@@ -354,7 +358,16 @@ function Sync-Settings($Entry) {
     $ops = Test-EntryHasOps $Entry
     $opsCmd = 'pwsh -NoProfile -File "' + (Join-Path $PSScriptRoot 'dossier-opsend.ps1').Replace('\', '/') + '"'
     $groups = Set-OpsHook $groups $ops "$opsCmd -On Start" 'startup|resume'
+    $guiScript = Join-Path $Entry.Home 'dossier-gui\bin\dossier-gui-hook.ps1'
+    $gui = $Entry.Gui.Enabled -and (Test-DsrScoped $guiScript Leaf)
+    $guiCmd = 'pwsh -NoProfile -File "' + $guiScript.Replace('\', '/') + '"'
+    $groups = Set-OpsHook $groups $gui $guiCmd '' 0 'dossier-gui-hook.ps1' $true
     $s.hooks.SessionStart = $groups
+    foreach ($ev in 'SubagentStart', 'SubagentStop', 'Notification') {
+        $groups = @(); if ($s.hooks.Contains($ev)) { $groups = @($s.hooks[$ev] | Where-Object { $null -ne $_ }) }
+        $groups = Set-OpsHook $groups $gui $guiCmd '' 0 'dossier-gui-hook.ps1' $true
+        if ($groups.Count) { $s.hooks[$ev] = $groups } elseif ($s.hooks.Contains($ev)) { $s.hooks.Remove($ev) }
+    }
 
     $groups = @(); if ($s.hooks.Contains('SessionEnd')) { $groups = @($s.hooks.SessionEnd | Where-Object { $null -ne $_ }) }
     $groups = Set-OpsHook $groups $ops "$opsCmd -On End" '' 10
@@ -391,10 +404,11 @@ function Sync-Settings($Entry) {
     if ($claimed.ask.Count) { $m.ask = $claimed.ask }
     if ($lead) { $m.agent = $lead }
     if ($ownTtl) { $m.subagentPromptCacheTtl = '1h' }
+    if ($gui) { $m.guiHooks = @('SessionStart', 'SubagentStart', 'SubagentStop', 'Notification') }
     $managed = $m | ConvertTo-Json -Depth 4
     $managedNow = if (Test-DsrScoped $managedFile) { (Read-DsrScoped $managedFile) } else { '' }
     if ($after -ne $before) {
-        $what = "update $file ($($deny.Count) deny rules, $($dirs.Count) additional dirs, $(if ($allow.Count) { "$($allow.Count) allow rules, " })guard hooks$(if ($ownStatusLine) { ', status line' })$(if ($lead) { ", main agent $lead" }))"
+        $what = "update $file ($($deny.Count) deny rules, $($dirs.Count) additional dirs, $(if ($allow.Count) { "$($allow.Count) allow rules, " })guard hooks$(if ($gui) { ', GUI hooks' })$(if ($ownStatusLine) { ', status line' })$(if ($lead) { ", main agent $lead" }))"
         Step $what { Write-DsrScoped $file $after } $file -Content $after
     }
     if ($managed -ne $managedNow) { Step "update $managedFile (rules dossier added)" { Write-DsrScoped $managedFile $managed } $managedFile -Content $managed }
