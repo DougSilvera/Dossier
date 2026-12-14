@@ -104,8 +104,8 @@ try {
     if ($id.Status -eq 'ok') { Write-DsrErr "[cc] $($entry.Key): $($id.Email) - $via" }
     else { Write-DsrErr "[cc] $($entry.Key): not logged in yet - $via. Run /login, as $(Get-DsrExpectText $entry)." }
     foreach ($p in @(Test-DsrLaunchable $entry)) {
-        if ($entry.Seat -eq 'enterprise' -and -not $override) { Write-DsrErr "[cc] refused: $p '$($entry.Key)' is an enterprise seat. Fix it, or pass --dossier-override."; exit 1 }
-        Write-DsrErr "[cc] WARNING: $p"
+        if ($entry.Seat -eq 'enterprise' -and -not $override) { Write-DsrErr "[cc] refused: $($p.Message) '$($entry.Key)' is an enterprise seat. Fix it, or pass --dossier-override."; exit 1 }
+        Write-DsrErr "[cc] WARNING: $($p.Message)"
     }
 
     $saved = @{}

@@ -3475,13 +3475,16 @@ try {
     Check 'launchable: it takes no override' (-not (Get-Command Test-DsrLaunchable).Parameters.ContainsKey('Override'))
     $sFile = "$s5eHome\settings.json"; $sText = [IO.File]::ReadAllText($sFile)
     $env:CLAUDE_BIN = $stub
+    $lcodes = @{ ANTHROPIC_API_KEY = 'apiKeySet'; ANTHROPIC_AUTH_TOKEN = 'authTokenSet'; ANTHROPIC_BASE_URL = 'baseUrlSet'; CLAUDE_CODE_USE_BEDROCK = 'bedrockSet'; CLAUDE_CODE_USE_VERTEX = 'vertexSet' }
     foreach ($v in 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX') {
         [Environment]::SetEnvironmentVariable($v, '1')
         $p = @(Test-DsrLaunchable $le); $p2 = @(Test-DsrLaunchable $lw)
-        Check "launchable: $v in the shell is one problem, for either seat" ($p.Count -eq 1 -and $p[0] -match "^$v is set in this shell;" -and $p2.Count -eq 1)
+        Check "launchable: $v in the shell is one problem, for either seat" ($p.Count -eq 1 -and $p[0].Message -match "^$v is set in this shell;" -and $p2.Count -eq 1)
+        Check "launchable: $v in the shell has the code $($lcodes[$v]), for either seat" ($p[0].Code -ceq $lcodes[$v] -and $p2[0].Code -ceq $lcodes[$v]) ($p | Out-String)
         Clear-Stub
         $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
         Check "cc: $v in the shell refuses an enterprise seat" ($r.Code -eq 1 -and $r.Err -match "refused: $v is set in this shell" -and -not (Test-Path "$tmp\stub.out")) $r.Err
+        Check "cc: $v refusal reads as it did before the codes" ($r.Err.Contains("[cc] refused: $v is set in this shell; requests may not go to 's5e's subscription login. 's5e' is an enterprise seat. Fix it, or pass --dossier-override.")) $r.Err
         $r = Run 'Invoke-Dossier.ps1' @('--dossier-override') "$ws\clients\s5e"
         Check "cc: --dossier-override starts an enterprise seat with $v set, as a warning" ($r.Code -eq 7 -and $r.Err -match "WARNING: $v is set") $r.Err
         $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5w"
@@ -3490,7 +3493,7 @@ try {
         $s = $sText | ConvertFrom-Json -AsHashtable; $s.env = @{ $v = '1' }
         [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
         $p = @(Test-DsrLaunchable $le)
-        Check "launchable: $v in the home's settings is one problem, and not for the other home" ($p.Count -eq 1 -and $p[0] -match "^$v is set in \S+settings\.json env;" -and @(Test-DsrLaunchable $lw).Count -eq 0) ($p -join '|')
+        Check "launchable: $v in the home's settings is one problem, and not for the other home" ($p.Count -eq 1 -and $p[0].Message -match "^$v is set in \S+settings\.json env;" -and $p[0].Code -ceq $lcodes[$v] -and @(Test-DsrLaunchable $lw).Count -eq 0) ($p | Out-String)
         $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
         Check "cc: $v in the home's settings refuses an enterprise seat" ($r.Code -eq 1 -and $r.Err -match "refused: $v is set in") $r.Err
         [IO.File]::WriteAllText($sFile, $sText)
@@ -3498,7 +3501,7 @@ try {
     [Environment]::SetEnvironmentVariable('ANTHROPIC_API_KEY', '1')
     $s = $sText | ConvertFrom-Json -AsHashtable; $s.env = @{ ANTHROPIC_API_KEY = '1' }; [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
     $p = @(Test-DsrLaunchable $le)
-    Check 'launchable: a variable in the shell and in settings is one problem naming both' ($p.Count -eq 1 -and $p[0] -match 'this shell and \S+settings\.json env;')
+    Check 'launchable: a variable in the shell and in settings is one problem naming both' ($p.Count -eq 1 -and $p[0].Message -match 'this shell and \S+settings\.json env;')
     Remove-Item Env:\ANTHROPIC_API_KEY
     $s.env = @{ ANTHROPIC_API_KEY = '' }; [IO.File]::WriteAllText($sFile, ($s | ConvertTo-Json -Depth 32))
     Check 'launchable: an empty value in settings is no problem' (@(Test-DsrLaunchable $le).Count -eq 0)
@@ -3507,9 +3510,10 @@ try {
     [IO.File]::WriteAllText($sFile, $sText)
     Set-Login "$s5eHome\.claude.json" 'me@firm.test'
     $p = @(Test-DsrLaunchable $le)
-    Check 'launchable: a login that is not the expected one is one problem' ($p.Count -eq 1 -and $p[0] -match 'is logged in as me@firm\.test, expected me@s5e\.test\. Run /logout, then /login\.') ($p -join '|')
+    Check 'launchable: a login that is not the expected one is one problem' ($p.Count -eq 1 -and $p[0].Message -match 'is logged in as me@firm\.test, expected me@s5e\.test\. Run /logout, then /login\.' -and $p[0].Code -ceq 'loginMismatch') ($p | Out-String)
     $r = Run 'Invoke-Dossier.ps1' @() "$ws\clients\s5e"
     Check 'cc: a wrong login refuses an enterprise seat' ($r.Code -eq 1 -and $r.Err -match 'refused: .*logged in as me@firm\.test') $r.Err
+    Check 'cc: the wrong-login refusal reads as it did before the codes' ($r.Err.Contains("[cc] refused: $s5eHome is logged in as me@firm.test, expected me@s5e.test. Run /logout, then /login. 's5e' is an enterprise seat. Fix it, or pass --dossier-override.")) $r.Err
     $r = Run 'Invoke-Dossier.ps1' @('--dossier-override') "$ws\clients\s5e"
     Check 'cc: --dossier-override starts it with a wrong login, with the problem as a warning' ($r.Code -eq 7 -and $r.Err -match 'WARNING: .*logged in as me@firm\.test') $r.Err
     Set-Login "$s5wHome\.claude.json" 'me@s5e.test'
@@ -4010,6 +4014,19 @@ try {
     Check 'gui hooks: a second sync is in sync' ($r.Out -match 'In sync\.') $r.Out
     $r = & $f9doctor 'f9w'
     Check 'gui hooks: doctor sees them in place' ($r.Code -eq 0 -and $r.Out -match 'ok\s+\[f9w\] GUI hooks in place') "$($r.Out) $($r.Err)"
+
+    & $f9put 'f9w' { param($sj) foreach ($h in @($sj.hooks.Notification | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -like '*dossier-gui-hook.ps1*' })) { $h.Remove('async') } }
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor FAILs a GUI hook that is not async' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f9w\] GUI hooks \(Notification\) in \S+ aren''t async or don''t run' -and $r.Out -notmatch 'GUI hooks in place') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $d = & $f9doctor 'f9w'
+    Check 'gui hooks: sync makes it async again, and the doctor is satisfied' ($r.Code -eq 0 -and $d.Code -eq 0 -and $d.Out -match 'ok\s+\[f9w\] GUI hooks in place') "$($r.Out) $($d.Out)"
+    & $f9put 'f9w' { param($sj) foreach ($h in @($sj.hooks.SubagentStop | ForEach-Object { $_.hooks } | Where-Object { [string]$_.command -like '*dossier-gui-hook.ps1*' })) { $h.command = 'pwsh -NoProfile -File "C:/elsewhere/dossier-gui/bin/dossier-gui-hook.ps1"' } }
+    $r = & $f9doctor 'f9w'
+    Check 'gui hooks: doctor FAILs a GUI hook that runs another home''s script' ($r.Code -eq 1 -and $r.Out -match 'FAIL\s+\[f9w\] GUI hooks \(SubagentStop\) in \S+ aren''t async or don''t run' -and $r.Out -notmatch 'GUI hooks in place') $r.Out
+    $r = Run 'Sync-Dossier.ps1' @('-Apply')
+    $d = & $f9doctor 'f9w'
+    Check 'gui hooks: sync points it back at this home, and the doctor is satisfied' ($r.Code -eq 0 -and $d.Code -eq 0 -and $d.Out -match 'ok\s+\[f9w\] GUI hooks in place') "$($r.Out) $($d.Out)"
 
     & $f9put 'f9w' { param($sj) $sj.hooks.Remove('SubagentStart') }
     $r = & $f9doctor 'f9w'

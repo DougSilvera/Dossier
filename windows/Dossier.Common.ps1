@@ -989,23 +989,25 @@ function Test-DsrIdentityMatches($Entry, $Identity) {
 function Get-DsrExpectText($Entry) { return (@($Entry.ExpectEmail, $Entry.ExpectOrg | Where-Object { $_ }) -join ' / ') }
 
 $script:DsrProviderVars = @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX')
+$script:DsrProviderCodes = @('apiKeySet', 'authTokenSet', 'baseUrlSet', 'bedrockSet', 'vertexSet')
 
-# The problems that would send a launch to the wrong account or terms, as strings; none means launchable.
+# The problems that would send a launch to the wrong account or terms, as {Code, Message}; none means launchable.
 # No override here: an enterprise seat's caller decides what a problem means. A home that isn't logged in yet is no problem.
 function Test-DsrLaunchable($Entry) {
-    $problems = New-Object System.Collections.Generic.List[string]
+    $problems = New-Object System.Collections.Generic.List[object]
     $id = Read-DsrIdentity $Entry.Home
-    if ($id.Status -eq 'ok' -and (Test-DsrIdentityMatches $Entry $id) -eq $false) { $problems.Add("$($Entry.Home) is logged in as $($id.Email), expected $(Get-DsrExpectText $Entry). Run /logout, then /login.") }
+    if ($id.Status -eq 'ok' -and (Test-DsrIdentityMatches $Entry $id) -eq $false) { $problems.Add([pscustomobject]@{ Code = 'loginMismatch'; Message = "$($Entry.Home) is logged in as $($id.Email), expected $(Get-DsrExpectText $Entry). Run /logout, then /login." }) }
     $homeEnv = @{}
     $settingsFile = Join-Path $Entry.Home 'settings.json'
     if (Test-Path -LiteralPath $settingsFile) {
         try { $se = ([IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json -AsHashtable).env; if ($se) { $homeEnv = $se } } catch { }
     }
-    foreach ($v in $script:DsrProviderVars) {
+    for ($i = 0; $i -lt $script:DsrProviderVars.Count; $i++) {
+        $v = $script:DsrProviderVars[$i]
         $where = @()
         if ([Environment]::GetEnvironmentVariable($v)) { $where += 'this shell' }
         if ($homeEnv.Contains($v) -and $homeEnv[$v]) { $where += "$settingsFile env" }
-        if ($where) { $problems.Add("$v is set in $($where -join ' and '); requests may not go to '$($Entry.Key)'s subscription login.") }
+        if ($where) { $problems.Add([pscustomobject]@{ Code = $script:DsrProviderCodes[$i]; Message = "$v is set in $($where -join ' and '); requests may not go to '$($Entry.Key)'s subscription login." }) }
     }
     return $problems.ToArray()
 }

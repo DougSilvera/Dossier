@@ -214,9 +214,17 @@ foreach ($e in $scopeEntries) {
     } elseif (-not $guiHave) {
         Report 'ok' "$tag GUI hooks not installed: $guiScript doesn't exist yet (the console installer writes it)"
     } else {
+        $guiPath = $guiScript.Replace('\', '/')
+        $guiBad = @($guiWired | Where-Object {
+            $ev = $_
+            @(@($s.hooks[$ev]) | ForEach-Object { $_.hooks } | Where-Object { $null -ne $_ -and [string]$_.command -like '*dossier-gui-hook.ps1*' } | Where-Object {
+                $_.async -ne $true -or ([string]$_.command).Replace('\', '/').IndexOf($guiPath, [StringComparison]::OrdinalIgnoreCase) -lt 0
+            }).Count
+        })
+        if ($guiBad.Count) { Report 'FAIL' "$tag GUI hooks ($($guiBad -join ', ')) in $settingsFile aren't async or don't run $guiScript, so they would block the host or run another script (Sync-Dossier -Apply)" }
         $guiMissing = @($guiWant | Where-Object { $_ -cnotin $guiWired }); $guiExtra = @($guiWired | Where-Object { $_ -cnotin $guiWant })
         if ($guiMissing.Count -or $guiExtra.Count) { Report 'WARN' "$tag GUI hooks in $settingsFile are out of date$(if ($guiMissing.Count) { "; missing: $($guiMissing -join ', ')" })$(if ($guiExtra.Count) { "; not wanted: $($guiExtra -join ', ')" }) (Sync-Dossier -Apply)" }
-        else { Report 'ok' "$tag GUI hooks in place" }
+        elseif (-not $guiBad.Count) { Report 'ok' "$tag GUI hooks in place" }
     }
     $permHooks = @(if ($isMap -and $s.hooks -is [System.Collections.IDictionary]) { @($s.hooks.PermissionRequest) | ForEach-Object { $_.hooks } | Where-Object { $null -ne $_ } })
     if (@($permHooks | Where-Object { [string]$_.command -like '*dossier-gui*' }).Count) { Report 'FAIL' "$tag a PermissionRequest hook names the GUI in $settingsFile; it would race the host's own prompt and decide for you" }
