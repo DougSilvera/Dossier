@@ -211,7 +211,7 @@ An enterprise home is pinned once `<home>\dossier-gui\trusted.json` exists (`Tes
 
 ### accepted\ and trusted.json
 
-A run from a pinned copy (`Enter-DsrPinRun`: `-Scope` is the entry's key, `trusted.json` exists, `Test-DsrPinnedCopy`) closes the scope guard's opening to the firm home's `skills` folder, and Sync reads its content inputs only from `<home>\dossier-gui\accepted\`, in the shapes of the sources, so the pane can write it from the bytes it displayed:
+A run from a pinned copy (`Enter-DsrPinRun`: `-Scope` is the entry's key, `trusted.json` exists, `Test-DsrPinnedCopy`) closes the scope guard's opening to the firm home's `skills` folder (`Set-DsrPinRunScope $Reg $Entry` arms exactly that scope, so a caller outside the pinned bin, such as the pane, can trust what a pinned run would), and Sync reads its content inputs only from `<home>\dossier-gui\accepted\`, in the shapes of the sources, so the pane can write it from the bytes it displayed:
 
 | Path under `accepted\` | Source it stands for | Used for |
 |---|---|---|

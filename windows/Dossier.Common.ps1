@@ -823,13 +823,20 @@ function Get-DsrPinRunRefusal($Reg, [string] $Scope, [string] $ScriptRoot) {
     return $null
 }
 
-# A run from the pinned copy of the enterprise entry named by -Scope: returns that entry and closes the scope to the
-# firm skills folder, since its content inputs come from accepted\.
+# Arms the scope a pinned run of the enterprise entry $Entry uses: Set-DsrScope for its key, then the firm skills folder
+# closed, since a pinned run's content inputs come from accepted\. Arms by itself, so callers need no Set-DsrScope first
+# and any scope armed before is replaced. Does not check that the entry is pinned or that the caller is the pinned copy.
+function Set-DsrPinRunScope($Reg, $Entry) {
+    Set-DsrScope $Reg $Entry.Key
+    $skills = Join-Path (Get-DsrDefaultHome) 'skills'
+    $script:DsrScope.Allowed = @($script:DsrScope.Allowed | Where-Object { -not [string]::Equals($_, $skills, [StringComparison]::OrdinalIgnoreCase) })
+}
+
+# A run from the pinned copy of the enterprise entry named by -Scope: returns that entry with the pinned-run scope armed.
 function Enter-DsrPinRun($Reg, [string] $Scope, [string] $ScriptRoot) {
     $e = @(Get-DsrScopeEntries $Reg $Scope | Where-Object { $_.Seat -eq 'enterprise' -and $_.Key -ceq $Scope })[0]
     if (-not $e -or -not (Test-DsrPinned $e) -or -not (Test-DsrPinnedCopy $e $ScriptRoot)) { return $null }
-    $skills = Join-Path (Get-DsrDefaultHome) 'skills'
-    $script:DsrScope.Allowed = @($script:DsrScope.Allowed | Where-Object { -not [string]::Equals($_, $skills, [StringComparison]::OrdinalIgnoreCase) })
+    Set-DsrPinRunScope $Reg $e
     return $e
 }
 

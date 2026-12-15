@@ -2999,6 +2999,13 @@ try {
     $h1 = Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme')
     Check 'trust hashes: the registry entry, each global field, the based-on product, every other entry, the listing and the repo heads' (($h1.Keys -join ',') -ceq 'registry:entry,registry:workspaceRoot,registry:permissions.allow,registry:agents.source,registry:agents.roles,registry:sharedSkills,registry:personalRules,registry:gui,registry:product:coreprod,registry:other:firm,registry:other:coreprod,registry:other:widgetco,listing:coreprod,git:coreprod') ($h1.Keys -join ',')
     Check 'accepted: the pinned copy closes the scope to the firm skills, a terminal run does not' ((Test-DsrInScope $liveSkill) -and $null -ne (Enter-DsrPinRun $x 'acme' "$pinBin\windows") -and -not (Test-DsrInScope $liveSkill) -and (Test-DsrInScope "$acc\personal.md") -and $null -eq (Enter-DsrPinRun $x 'acme' $win))
+    $null = Enter-DsrPinRun $x 'acme' "$pinBin\windows"
+    $pinScope = $script:DsrScope
+    $script:DsrScope = $null
+    Set-DsrPinRunScope $x (Find-DsrEntry $x 'acme')
+    $fnScope = $script:DsrScope
+    Check 'pin run scope: Set-DsrPinRunScope arms what Enter-DsrPinRun does, from a bare state' ($null -ne $pinScope -and $null -ne $fnScope -and $fnScope.Name -ceq $pinScope.Name -and ($fnScope.Forbidden -join '|') -ceq ($pinScope.Forbidden -join '|') -and ($fnScope.Allowed -join '|') -ceq ($pinScope.Allowed -join '|')) "$($fnScope.Allowed -join '|') vs $($pinScope.Allowed -join '|')"
+    Check 'pin run scope: Set-DsrPinRunScope leaves the firm skills out of scope, accepted\ and the product roots in' (-not (Test-DsrInScope $liveSkill) -and (Test-DsrInScope "$acc\personal.md") -and (Test-DsrInScope "$coreRepo\.git"))
     $script:DsrScope = $null
     SetReg (With $acmeP @{ name = 'Acme Two' })
     $x2 = Read-DsrRegistry -Scope acme; Set-DsrScope $x2 'acme'
