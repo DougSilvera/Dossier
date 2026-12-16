@@ -2786,9 +2786,9 @@ try {
     [IO.File]::WriteAllText("$tmp\.dossier\personal.md", "# Personal`n`nNo commits.`nBase.`n")
     $r = Run 'Sync-Dossier.ps1' @('-Apply')
     Check 'pin: unpinned baseline sync exits 0' ($r.Code -eq 0) "$($r.Out) $($r.Err)"
-    $ed = @((Rule "$pinBin"), (Rule "$pinDir\trusted.json" -File), (Rule "$pinDir\accepted")) | ForEach-Object { $_.Replace('Read(', 'Edit(') }
+    $ed = @((Rule "$pinBin"), (Rule "$pinDir\trusted.json" -File), (Rule "$pinDir\accepted-registry.json" -File), (Rule "$pinDir\accepted")) | ForEach-Object { $_.Replace('Read(', 'Edit(') }
     $deny = @((Read-Json "$aHome\settings.json").permissions.deny)
-    Check 'pin: Edit-only denies on bin, trusted.json and accepted are in an unpinned enterprise home' (@($ed | Where-Object { $_ -notin $deny }).Count -eq 0 -and @($ed | Where-Object { $_.Replace('Edit(', 'Read(') -in $deny }).Count -eq 0) ($deny -join ' ')
+    Check 'pin: Edit-only denies on bin, trusted.json, accepted-registry.json and accepted are in an unpinned enterprise home' (@($ed | Where-Object { $_ -notin $deny }).Count -eq 0 -and @($ed | Where-Object { $_.Replace('Edit(', 'Read(') -in $deny }).Count -eq 0) ($deny -join ' ')
     Check 'pin: other homes get no pin denies' (@((Read-Json "$wHome\settings.json").permissions.deny | Where-Object { $_ -like '*dossier-gui*' }).Count -eq 0)
     $r = Run 'Test-Dossier.ps1' @('-Scope', 'acme')
     Check 'pin: unpinned doctor does not report a pin' ($r.Out -notmatch 'pinned' -and $r.Out -match 'ok\s+\[acme\] deny rules in place') $r.Out
@@ -2998,6 +2998,16 @@ try {
     $x = Read-DsrRegistry -Scope acme; Set-DsrScope $x 'acme'
     $h1 = Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme')
     Check 'trust hashes: the registry entry, each global field, the based-on product, every other entry, the listing and the repo heads' (($h1.Keys -join ',') -ceq 'registry:entry,registry:workspaceRoot,registry:permissions.allow,registry:agents.source,registry:agents.roles,registry:sharedSkills,registry:personalRules,registry:gui,registry:product:coreprod,registry:other:firm,registry:other:coreprod,registry:other:widgetco,listing:coreprod,git:coreprod') ($h1.Keys -join ',')
+    $tx = Get-DsrTrustHashes $x (Find-DsrEntry $x 'acme') -AsText
+    $regNames = @($h1.Keys | Where-Object { $_ -like 'registry:*' })
+    Check 'trust texts: the text set is exactly the registry:* names, in order' (($tx.Keys -join ',') -ceq ($regNames -join ',') -and $regNames.Count -gt 0) ($tx.Keys -join ',')
+    Check 'trust texts: for every registry input, the hash of its text is the trust hash' (@($regNames | Where-Object { (Get-DsrTextHash $tx[$_]) -cne $h1[$_] }).Count -eq 0)
+    $r2 = $x.Raw | ConvertTo-Json -Depth 20 | ConvertFrom-Json
+    $r2.sharedSkills = @('a'); $r2 | Add-Member -NotePropertyName permissions -NotePropertyValue ([pscustomobject]@{ allow = @('Bash') }) -Force
+    $fakeReg = [pscustomobject]@{ Raw = $r2; Entries = $x.Entries }
+    $fakeEntry = [pscustomobject]@{ Key = 'acme'; SharedPermissions = $true; BasedOn = @() }
+    $tx1 = Get-DsrTrustHashes $fakeReg $fakeEntry -AsText
+    Check 'trust texts: one sharedSkills comes back as an array text, one permissions.allow as the plain value' ($tx1['registry:sharedSkills'] -ceq '["a"]' -and $tx1['registry:permissions.allow'] -ceq '"Bash"') "$($tx1['registry:sharedSkills']) $($tx1['registry:permissions.allow'])"
     Check 'accepted: the pinned copy closes the scope to the firm skills, a terminal run does not' ((Test-DsrInScope $liveSkill) -and $null -ne (Enter-DsrPinRun $x 'acme' "$pinBin\windows") -and -not (Test-DsrInScope $liveSkill) -and (Test-DsrInScope "$acc\personal.md") -and $null -eq (Enter-DsrPinRun $x 'acme' $win))
     $null = Enter-DsrPinRun $x 'acme' "$pinBin\windows"
     $pinScope = $script:DsrScope

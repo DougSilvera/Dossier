@@ -233,9 +233,11 @@ Roles, templates and the product skill come from the pinned copy. Before plannin
 | `listing:<key>` | the sorted `Get-DsrProductReadDenies` list of each readable based-on product (the `clientRead` listing on disk) |
 | `git:<key>` | `paths` and each readable repo's `dir`, `path` and HEAD, from `Get-DsrProductStatus -NoForks` (the product side only; the client's own repos are never read, inside Claude or not) |
 
+`Get-DsrTrustHashes $Reg $Entry -AsText` returns the same `registry:*` names mapped to the exact compact-JSON string each hash was taken of (no `listing:` or `git:`), so a caller can keep the text beside the hash and diff it later; `Get-DsrTextHash` of a text equals the hash. Store it as returned, never re-serialised.
+
 Registry values are hashed from the object `Read-DsrRegistry` parsed (`Raw`), not a fresh read of the file, so Import's single read and Sync's own read are checked alike; the listing and repo heads are read from disk when the check runs. Property order inside a hashed object follows the file, so reordering keys counts as a change. After planning and before any write (a dry run too), Sync compares the computed names with `inputs`, in both directions (a name present on one side only is a mismatch), and refuses with exit 1 and one `Refused: <name> changed since it was accepted (hash <now>, expected <trusted>).` line per difference, as `-PlanHash` refuses a changed plan. A `trusted.json` that can't be parsed or has no `inputs` map is refused the same way. `accepted\` bytes are not hashed by Sync; the pane's own hashes cover them.
 
-Sync adds Edit-only denies on `<home>\dossier-gui\bin`, `trusted.json` and `accepted\` to an enterprise home's own settings in every run that writes them, pinned or not (`Get-DsrDeniedPaths`, the `EditOnly` pattern), so the doctor's missing-deny check covers them. The doctor reports a pinned home, and FAILs one with no `accepted\`.
+Sync adds Edit-only denies on `<home>\dossier-gui\bin`, `trusted.json`, `accepted-registry.json` and `accepted\` to an enterprise home's own settings in every run that writes them, pinned or not (`Get-DsrDeniedPaths`, the `EditOnly` pattern), so the doctor's missing-deny check covers them. The doctor reports a pinned home, and FAILs one with no `accepted\`.
 
 ### Registry fields and the writer
 

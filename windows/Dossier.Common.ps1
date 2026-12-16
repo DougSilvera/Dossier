@@ -857,9 +857,13 @@ function Get-DsrTextHash([string] $Text) { return [Convert]::ToHexString([Securi
 # The inputs trusted.json pins that can't be snapshotted into accepted\, as name -> SHA-256. Registry values come from
 # the text Read-DsrRegistry parsed ($Reg.Raw), never a fresh read; the listing and git data are read from disk now.
 # The client's own repos are not read: only the product side is hashed.
-function Get-DsrTrustHashes($Reg, $Entry) {
+# -AsText returns name -> the exact string hashed, for the registry:* names only (no listing: or git:, which aren't read).
+function Get-DsrTrustHashes($Reg, $Entry, [switch] $AsText) {
     $h = [ordered]@{}
-    function Put([string] $Name, $Value) { $h[$Name] = Get-DsrTextHash (ConvertTo-Json -InputObject $Value -Depth 10 -Compress) }
+    function Put([string] $Name, $Value) {
+        $t = ConvertTo-Json -InputObject $Value -Depth 10 -Compress
+        $h[$Name] = $(if ($AsText) { $t } else { Get-DsrTextHash $t })
+    }
     $raw = $Reg.Raw
     Put 'registry:entry' (@($raw.clients | Where-Object { $_.key -ceq $Entry.Key })[0])
     Put 'registry:workspaceRoot' $raw.workspaceRoot
@@ -875,6 +879,7 @@ function Get-DsrTrustHashes($Reg, $Entry) {
     foreach ($o in @($Reg.Entries | Where-Object { $_.Key -cne $Entry.Key })) {
         Put "registry:other:$($o.Key)" ([ordered]@{ roots = $o.Roots; home = $o.Home; formerRoots = $o.FormerRoots })
     }
+    if ($AsText) { return $h }
     foreach ($p in @(Get-DsrProducts $Reg | Where-Object { $_.Key -cin $Entry.BasedOn -and (Test-DsrProductReadable $Entry $_) })) {
         $names = [string[]]@(Get-DsrProductReadDenies $p | ForEach-Object { "$($_.Path)|$($_.IsFile)" })
         [Array]::Sort($names, [StringComparer]::Ordinal)
@@ -1068,7 +1073,7 @@ function Get-DsrDeniedPaths($Reg, $Entry) {
     #   A client or product: every other client's and product's root and home, the hub, and the
     #   firm home and state file. A client reading a product (Test-DsrProductReadable) instead
     #   gets Edit denied on its root and Read denied on everything outside clientRead.
-    #   An enterprise client's own home: Edit-only on dossier-gui\bin, trusted.json and accepted\.
+    #   An enterprise client's own home: Edit-only on dossier-gui\bin, trusted.json, accepted-registry.json and accepted\.
     #   Every home: Edit-only on the registry, except a firm-account home when agentsEditRegistry is
     #   on (an enterprise home keeps it); every home but the firm's: Edit-only on the roster folder.
     $out = New-Object System.Collections.Generic.List[object]
@@ -1077,7 +1082,7 @@ function Get-DsrDeniedPaths($Reg, $Entry) {
     if ($Entry.Kind -ne 'firm' -and $Reg.Agents) { Add $Reg.Agents.Source $false $true }
     if ($Entry.Seat -eq 'enterprise') {
         $pin = Get-DsrPinDir $Entry
-        Add (Join-Path $pin 'bin') $false $true; Add (Join-Path $pin 'trusted.json') $true $true; Add (Join-Path $pin 'accepted') $false $true
+        Add (Join-Path $pin 'bin') $false $true; Add (Join-Path $pin 'trusted.json') $true $true; Add (Join-Path $pin 'accepted-registry.json') $true $true; Add (Join-Path $pin 'accepted') $false $true
     }
     foreach ($e in $Reg.Entries) {
         if ($e.Key -eq $Entry.Key) { continue }
